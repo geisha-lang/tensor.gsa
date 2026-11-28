@@ -59,7 +59,9 @@ jobs:
         if: steps.cache-geisha.outputs.cache-hit != 'true'
         run: |
           SRC="$(mktemp -d)"
-          git clone --depth 1 https://github.com/geisha-lang/geisha.gsa.git "$SRC"
+          git init "$SRC"
+          git -C "$SRC" fetch --depth 1 https://github.com/geisha-lang/geisha.gsa.git "${{ steps.geisha-rev.outputs.sha }}"
+          git -C "$SRC" checkout --detach FETCH_HEAD
           make -C "$SRC" runtime stage1 stage2
           mkdir -p "$HOME/.geisha/bin" "$HOME/.geisha/lib"
           cp "$SRC/build/geisha2" "$HOME/.geisha/bin/geisha"

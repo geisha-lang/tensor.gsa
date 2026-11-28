@@ -149,15 +149,16 @@ pub verified def normalizeAxis(rank: Int, axis: Int): Int
         ((rank > 0 && 0 - rank <= axis && axis < rank) ==> (0 <= r && r < rank))
 = if (axis < 0) rank + axis else axis
 
-verified def padLeftOnes(sh: List Int, targetLen: Int): List Int =
-    if (targetLen <= listLen(sh)) sh else padLeftOnes(Cons(1, sh), targetLen)
+verified def padOnes(sh: List Int, count: Int): List Int
+    requires count >= 0
+    decreases count
+= if (count <= 0) sh else Cons(1, padOnes(sh, count - 1))
 
 pub verified def tryBroadcastShape(a: List Int, b: List Int): Option (List Int) = {
     let la = listLen(a);
     let lb = listLen(b);
-    let nd = if (la > lb) la else lb;
-    let pa = padLeftOnes(a, nd);
-    let pb = padLeftOnes(b, nd);
+    let pa = if (la < lb) padOnes(a, lb - la) else a;
+    let pb = if (lb < la) padOnes(b, la - lb) else b;
     let ca = cellNew(pa);
     let cb = cellNew(pb);
     let acc = cellNew(Nil);
@@ -188,8 +189,9 @@ pub def broadcastShape(a: List Int, b: List Int): List Int = match tryBroadcastS
 }
 
 pub verified def broadcastStrides(inShape: List Int, outShape: List Int): List Int = {
+    let nin = listLen(inShape);
     let nd = listLen(outShape);
-    let padded = padLeftOnes(inShape, nd);
+    let padded = if (nin < nd) padOnes(inShape, nd - nin) else inShape;
     let revIn = listRev(padded);
     let revOut = listRev(outShape);
     let ci = cellNew(revIn);

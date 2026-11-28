@@ -4,6 +4,7 @@
 use std.option.{Option, Some, None}
 use std.list.{listLen, listRev}
 use std.vec.{vecNew, vecPush, vecGet}
+use std.str.intToStr
 use tensor.backend.{Device, Cpu, devId, sgemmCpu, bgemmCpu}
 use tensor.cpu.{
     cpuCopyAt, cpuBinopSame, cpuScale, cpuAddScalar, cpuPowScalarFwd, cpuPowScalarBwd,
@@ -309,9 +310,20 @@ verified def replaceLastDim(sh: List Int, newLast: Int): List Int = match sh {
     Cons(h, r) -> Cons(h, replaceLastDim(r, newLast)),
 }
 
+pub verified def checkPositiveDim(d: Int): Bool
+    ensures r -> (r <==> d > 0)
+= d > 0
+
 pub verified def safeDivRows(numel: Int, denom: Int): Int
     ensures r -> (denom <= 0 ==> r == 0) && (denom > 0 ==> r == numel / denom)
 = if (denom > 0) numel / denom else 0
+
+def requireDivRows(opName: String, numel: Int, denom: Int): Int =
+    if (denom <= 0) {
+        printLn("[tensor.ops] FATAL: " + opName + " requires positive inner/reduction dimension, got " + intToStr(denom));
+        sys.proc.exit(1);
+        0
+    } else safeDivRows(numel, denom)
 
 def dispatchSgemmBeta(ta: Bool, tb: Bool, m: Int, n: Int, k: Int, beta: Float, a: Tensor, b: Tensor, out: Tensor): Void =
     if (isCuda(a.device)) cudaSgemm(devId(a.device), ta, tb, m, n, k, floatToF32(1.0), a.buf, b.buf, floatToF32(beta), out.buf)
@@ -348,7 +360,7 @@ pub def matmul(a: Tensor, b: Tensor): Tensor = {
 pub def matmulNT(x: Tensor, w: Tensor): Tensor = {
     let outDim = dimAt(w.shape, 0);
     let inDim = dimAt(w.shape, 1);
-    let rows = safeDivRows(x.numel, inDim);
+    let rows = requireDivRows("matmulNT", x.numel, inDim);
     let outShape = replaceLastDim(x.shape, outDim);
     let out = allocTensorOn(outShape, x.device);
     dispatchSgemm(false, true, rows, outDim, inDim, x, w, out);
@@ -687,7 +699,7 @@ pub def maxAxis(x: Tensor, axis: Int, keepDim: Bool): Tensor = {
 pub def logSumExpLast(x: Tensor): Tensor = {
     let rank = listLen(x.shape);
     let cols = dimAt(x.shape, rank - 1);
-    let rows = safeDivRows(x.numel, cols);
+    let rows = requireDivRows("logSumExpLast", x.numel, cols);
     let outSh = removeAt(x.shape, rank - 1);
     let out = allocTensorOn(if (listLen(outSh) == 0) [1] else outSh, x.device);
     if (isCuda(x.device)) cudaLogSumExpFwd(devId(x.device), x.buf, out.buf, rows, cols)
@@ -712,7 +724,7 @@ pub def l2NormFloat(x: Tensor): Float =
 
 pub def rmsNorm(x: Tensor, w: Tensor, eps: Float): Tensor = {
     let dim = w.numel;
-    let rows = safeDivRows(x.numel, dim);
+    let rows = requireDivRows("rmsNorm", x.numel, dim);
     let out = allocTensorOn(x.shape, x.device);
     if (isCuda(x.device)) cudaRmsNormFwd(devId(x.device), x.buf, w.buf, out.buf, rows, dim, eps)
     else if (isMetal(x.device)) metalRmsNormFwd(x.gpuBuf, w.gpuBuf, out.gpuBuf, rows, dim, eps)
@@ -733,7 +745,7 @@ pub def rmsNorm(x: Tensor, w: Tensor, eps: Float): Tensor = {
 
 pub def layerNorm(x: Tensor, w: Tensor, b: Tensor, eps: Float): Tensor = {
     let dim = w.numel;
-    let rows = safeDivRows(x.numel, dim);
+    let rows = requireDivRows("layerNorm", x.numel, dim);
     let out = allocTensorOn(x.shape, x.device);
     if (isCuda(x.device)) cudaLayerNormFwd(devId(x.device), x.buf, w.buf, b.buf, out.buf, rows, dim, eps)
     else { syncDevice(x.device); cpuLayerNormFwd(x.buf, w.buf, b.buf, out.buf, rows, dim, eps) };
@@ -755,7 +767,7 @@ pub def layerNorm(x: Tensor, w: Tensor, b: Tensor, eps: Float): Tensor = {
 
 pub def l2NormLast(x: Tensor, eps: Float): Tensor = {
     let cols = dimAt(x.shape, listLen(x.shape) - 1);
-    let rows = safeDivRows(x.numel, cols);
+    let rows = requireDivRows("l2NormLast", x.numel, cols);
     let out = allocTensorOn(x.shape, x.device);
     if (isCuda(x.device)) cudaL2NormLastFwd(devId(x.device), x.buf, out.buf, rows, cols, eps)
     else { syncDevice(x.device); cpuL2NormLastFwd(x.buf, out.buf, rows, cols, eps) };
@@ -771,7 +783,7 @@ pub def l2NormLast(x: Tensor, eps: Float): Tensor = {
 
 pub def softmax(x: Tensor): Tensor = {
     let cols = dimAt(x.shape, listLen(x.shape) - 1);
-    let rows = safeDivRows(x.numel, cols);
+    let rows = requireDivRows("softmax", x.numel, cols);
     let out = allocTensorOn(x.shape, x.device);
     if (isCuda(x.device)) cudaSoftmaxFwd(devId(x.device), x.buf, out.buf, rows, cols)
     else if (isMetal(x.device)) metalSoftmaxFwd(x.gpuBuf, out.gpuBuf, rows, cols)
@@ -791,7 +803,7 @@ pub def logSoftmax(x: Tensor): Tensor = sub(x, unsqueeze(logSumExpLast(x), -1))
 
 pub def crossEntropyIgnore(logits: Tensor, targets: IntTensor, ignoreIndex: Int): Tensor = {
     let vocab = dimAt(logits.shape, listLen(logits.shape) - 1);
-    let rows = safeDivRows(logits.numel, vocab);
+    let rows = requireDivRows("crossEntropyIgnore", logits.numel, vocab);
     let lse = allocTensorOn([rows], logits.device);
     let (lossVal, valid) = if (isCuda(logits.device)) cudaCrossEntropyFwd(devId(logits.device), logits.buf, targets.buf, lse.buf, rows, vocab, ignoreIndex)
                            else { syncDevice(logits.device); cpuCrossEntropyFwd(logits.buf, targets.buf, lse.buf, rows, vocab, ignoreIndex) };
@@ -818,7 +830,7 @@ def copyAtDevice(dev: Device, dst: ForeignPtr, dstOff: Int, src: ForeignPtr, src
 pub def fusedLinearCrossEntropyChunked(h: Tensor, w: Tensor, targets: IntTensor, ignoreIndex: Int, chunkRows: Int): Tensor = {
     let vocab = dimAt(w.shape, 0);
     let dim = dimAt(w.shape, 1);
-    let rows = safeDivRows(h.numel, dim);
+    let rows = requireDivRows("fusedLinearCrossEntropyChunked", h.numel, dim);
     let dev = h.device;
     let csz = if (chunkRows > 0 && chunkRows < rows) chunkRows else rows;
     let lseChunks = vecNew();
