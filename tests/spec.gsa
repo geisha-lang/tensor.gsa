@@ -12,18 +12,19 @@ use sys.fs.removeFile
 use sys.io.eprintLn
 use sys.proc.exit
 
-use tensor.backend.{Cpu, Metal, Cuda}
+use tensor.backend.{Cpu, Metal, Cuda, devKind, devId}
 use tensor.metal.metalAvailable
 use tensor.cuda.cudaDeviceCount
 use tensor.tensor.{
     Tensor, fromList, fromI32List, fromI32ListOn, randnOn, zeros, ones, toDevice, getAt, item,
-    shapeEq, tryBroadcastShape, axpyInPlace
+    shapeProd, shapeEq, normalizeAxis, tryBroadcastShape, broadcastStrides, axpyInPlace
 }
 use tensor.ops.{
     add, sub, mul, divT, scale, addScalar, silu, gelu, sigmoid, exp, log, square, clamp, softplus, reshape,
     rmsNorm, layerNorm, l2NormLast, softmax, logSumExpLast, rope, transpose2d,
     crossEntropy, crossEntropyIgnore, fusedLinearCrossEntropyChunked, mseLoss, matmul, matmulNT,
-    sliceAxis, chunkAxis, catAxis, padAxis, sumAll, sumAxis, maxAxis, meanAxis, meanAll, l2NormFloat
+    sliceAxis, chunkAxis, catAxis, padAxis, sumAll, sumAxis, maxAxis, meanAxis, meanAll, l2NormFloat,
+    safeDivRows
 }
 use tensor.jit.{jit1, jit2, jitCompileCount, jitCacheHits, checkpoint, clearJitCaches}
 use tensor.ad.{Params, valueAndGrad, tryValueAndGrad, paramCount}
@@ -34,7 +35,7 @@ use tensor.optim.{
 }
 use tensor.safetensors.{
     StateDict, stateDictList, saveSafetensors, loadSafetensors,
-    HfLlamaConfig, saveHfLlamaConfig
+    HfLlamaConfig, saveHfLlamaConfig, validSafetensorsSlice
 }
 
 def absF(x: Float): Float = if (x < 0.0) -x else x
@@ -45,6 +46,11 @@ def assertTrue(label: String, ok: Bool): Result Void String =
 def hasKey(xs: List (String, Tensor), target: String): Bool = match xs {
     Nil -> false,
     Cons((k, _), r) -> if (k == target) true else hasKey(r, target),
+}
+
+def countEntries(xs: List (String, Tensor)): Int = match xs {
+    Nil -> 0,
+    Cons(_, r) -> 1 + countEntries(r),
 }
 
 // 1. Broadcasting arithmetic + backward grad check
@@ -227,7 +233,7 @@ def testSafetensorsRoundtrip(trained: CausalLM): Result Void String = {
     let stPath = "/tmp/tensor_gsa_spec_model.safetensors";
     let cfgPath = "/tmp/tensor_gsa_spec_config.json";
     let nSaved = saveSafetensors(stPath, trained)?;
-    let _ = assertTrue("saved_tensor_count", nSaved == listLen(sd))?;
+    let _ = assertTrue("saved_tensor_count", nSaved == countEntries(sd))?;
     let _ = saveHfLlamaConfig(cfgPath, HfLlamaConfig {
         vocabSize: 16, hiddenSize: 32, intermediateSize: 64,
         numHiddenLayers: 2, numAttentionHeads: 4, rmsNormEps: 1.0e-5, ropeTheta: 10000.0,
@@ -481,6 +487,21 @@ def testAstraRegressions(): Result Void String = {
     Ok(())
 }
 
+def testContractRegressions(): Result Void String = {
+    let _ = assertTrue("contract_shape_prod_empty", shapeProd(Nil) == 1)?;
+    let _ = assertTrue("contract_shape_prod_2x3x4", shapeProd([2, 3, 4]) == 24)?;
+    let _ = assertTrue("contract_normalize_axis_neg", normalizeAxis(4, -1) == 3)?;
+    let _ = assertTrue("contract_normalize_axis_pos", normalizeAxis(4, 1) == 1)?;
+    let _ = assertTrue("contract_bcast_strides_row", shapeEq(broadcastStrides([1, 3], [2, 3]), [0, 1]))?;
+    let _ = assertTrue("contract_bcast_strides_col", shapeEq(broadcastStrides([2, 1], [2, 3]), [1, 0]))?;
+    let _ = assertTrue("contract_safe_div_rows_pos", safeDivRows(12, 4) == 3)?;
+    let _ = assertTrue("contract_safe_div_rows_zero", safeDivRows(12, 0) == 0 && safeDivRows(12, -2) == 0)?;
+    let _ = assertTrue("contract_st_slice_valid", validSafetensorsSlice(64, intToI64(128), intToI64(0), intToI64(64)))?;
+    let _ = assertTrue("contract_st_slice_oob", !validSafetensorsSlice(64, intToI64(128), intToI64(0), intToI64(65)))?;
+    let _ = assertTrue("contract_dev_kind_id", devKind(Cpu) == 0 && devKind(Cuda(1)) == 1 && devId(Metal(2)) == 2)?;
+    Ok(())
+}
+
 def runAll(): Result Void String = {
     let _ = testBroadcasting()?;
     let _ = testUniversalOps()?;
@@ -492,6 +513,7 @@ def runAll(): Result Void String = {
     let _ = testCudaGpu()?;
     let _ = testJitAndCheckpoint()?;
     let _ = testAstraRegressions()?;
+    let _ = testContractRegressions()?;
     Ok(())
 }
 

@@ -22,9 +22,11 @@ pub data Rng {
     seed: Int64,
 }
 
-pub def rngNew(seed: Int): Rng = Rng { seed: intToI64(seed) }
+pub verified def rngNew(seed: Int): Rng
+    ensures r -> r.seed == intToI64(seed)
+= Rng { seed: intToI64(seed) }
 
-pub def rngNext(r: Rng): (Int64, Rng) = {
+pub verified def rngNext(r: Rng): (Int64, Rng) = {
     let next = r.seed * intToI64(1664525) + intToI64(1013904223);
     (next, Rng { seed: next })
 }
@@ -135,7 +137,7 @@ pub def initAttention(dim: Int, nHeads: Int, ropeTheta: Float, dev: Device, r: R
     let (op, r4) = initLinear(dim, dim, false, dev, r3);
     (Attention {
         q_proj: qp, k_proj: kp, v_proj: vp, o_proj: op,
-        nHeads: nHeads, headDim: dim / nHeads, ropeTheta: ropeTheta,
+        nHeads: nHeads, headDim: if (nHeads > 0) dim / nHeads else 0, ropeTheta: ropeTheta,
     }, r4)
 }
 

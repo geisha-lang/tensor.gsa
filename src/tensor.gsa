@@ -115,36 +115,44 @@ pub data IntTensor {
 // Shape & Broadcast Utilities
 // ============================================================================
 
-pub def shapeProd(sh: List Int): Int = match sh {
+pub verified def shapeProd(sh: List Int): Int
+    ensures r -> match sh { Nil -> r == 1, Cons(_, _) -> true }
+= match sh {
     Nil -> 1,
     Cons(d, r) -> d * shapeProd(r),
 }
 
-pub def shapeEq(a: List Int, b: List Int): Bool = match (a, b) {
+pub verified def shapeEq(a: List Int, b: List Int): Bool
+    ensures r -> match (a, b) {
+        (Nil, Nil) -> r,
+        (Cons(_, _), Nil) -> !r,
+        (Nil, Cons(_, _)) -> !r,
+        _ -> true,
+    }
+= match (a, b) {
     (Nil, Nil) -> true,
     (Cons(x, rx), Cons(y, ry)) -> x == y && shapeEq(rx, ry),
     _ -> false,
 }
 
-pub def dimAt(sh: List Int, idx: Int): Int = match listNth(sh, idx) {
+pub verified def dimAt(sh: List Int, idx: Int): Int
+    ensures r -> (idx < 0) ==> r == 1
+= match listNth(sh, idx) {
     Some(d) -> d,
     None -> 1,
 }
 
-pub def normalizeAxis(rank: Int, axis: Int): Int =
-    if (axis < 0) rank + axis else axis
+pub verified def normalizeAxis(rank: Int, axis: Int): Int
+    ensures r ->
+        ((axis >= 0) ==> r == axis) &&
+        ((axis < 0) ==> r == rank + axis) &&
+        ((rank > 0 && 0 - rank <= axis && axis < rank) ==> (0 <= r && r < rank))
+= if (axis < 0) rank + axis else axis
 
-def padLeftOnes(sh: List Int, targetLen: Int): List Int = {
-    let cur = cellNew(sh);
-    let len = cellNew(listLen(sh));
-    while (cellGet(len) < targetLen) {
-        cellSet(cur, Cons(1, cellGet(cur)));
-        cellSet(len, cellGet(len) + 1)
-    };
-    cellGet(cur)
-}
+verified def padLeftOnes(sh: List Int, targetLen: Int): List Int =
+    if (targetLen <= listLen(sh)) sh else padLeftOnes(Cons(1, sh), targetLen)
 
-pub def tryBroadcastShape(a: List Int, b: List Int): Option (List Int) = {
+pub verified def tryBroadcastShape(a: List Int, b: List Int): Option (List Int) = {
     let la = listLen(a);
     let lb = listLen(b);
     let nd = if (la > lb) la else lb;
@@ -179,7 +187,7 @@ pub def broadcastShape(a: List Int, b: List Int): List Int = match tryBroadcastS
     },
 }
 
-pub def broadcastStrides(inShape: List Int, outShape: List Int): List Int = {
+pub verified def broadcastStrides(inShape: List Int, outShape: List Int): List Int = {
     let nd = listLen(outShape);
     let padded = padLeftOnes(inShape, nd);
     let revIn = listRev(padded);
@@ -231,12 +239,16 @@ pub def packI32List(xs: List Int): ForeignPtr = {
 pub def allocBuf(_dev: Device, nbytes: Int64): ForeignPtr =
     foreignPtrAlloc(if (nbytes > intToI64(0)) nbytes else intToI64(4))
 
-pub def isMetal(d: Device): Bool = match d {
+pub verified def isMetal(d: Device): Bool
+    ensures r -> r <==> match d { Metal(_) -> true, _ -> false }
+= match d {
     Metal(_) -> true,
     _ -> false,
 }
 
-pub def isCuda(d: Device): Bool = match d {
+pub verified def isCuda(d: Device): Bool
+    ensures r -> r <==> match d { Cuda(_) -> true, _ -> false }
+= match d {
     Cuda(_) -> true,
     _ -> false,
 }
@@ -391,7 +403,9 @@ pub def intTensorFromHostBufOn(sh: List Int, hostBuf: ForeignPtr, dev: Device): 
     }
 }
 
-pub def tensorDevice(t: Tensor): Device = t.device
+pub verified def tensorDevice(t: Tensor): Device
+    ensures r -> r == t.device
+= t.device
 
 pub def toDevice(t: Tensor, dev: Device): Tensor =
     if (t.device == dev) t
@@ -431,8 +445,9 @@ pub def toDevice(t: Tensor, dev: Device): Tensor =
         customVjp([tid], out, (g: Tensor) -> [(tid, toDevice(g, srcDev))])
     }
 
-pub def detach(t: Tensor): Tensor =
-    Tensor { buf: t.buf, gpuBuf: t.gpuBuf, shape: t.shape, numel: t.numel, device: t.device, nodeId: -1, irId: -1, version: t.version }
+pub verified def detach(t: Tensor): Tensor
+    ensures r -> r.nodeId == -1 && r.irId == -1 && r.numel == t.numel && r.device == t.device
+= Tensor { buf: t.buf, gpuBuf: t.gpuBuf, shape: t.shape, numel: t.numel, device: t.device, nodeId: -1, irId: -1, version: t.version }
 
 pub def getAt(t: Tensor, idx: Int): Float = match t.device {
     Cuda(_) -> {
@@ -563,7 +578,9 @@ pub def stampLeaf(tp: Tape, t: Tensor): Tensor = {
     Tensor { buf: t.buf, gpuBuf: t.gpuBuf, shape: t.shape, numel: t.numel, device: t.device, nodeId: id, irId: -1, version: t.version }
 }
 
-def anyTracked(ids: List Int): Bool = match ids {
+verified def anyTracked(ids: List Int): Bool
+    ensures r -> match ids { Nil -> !r, Cons(i, _) -> (i >= 0) ==> r }
+= match ids {
     Nil -> false,
     Cons(i, r) -> if (i >= 0) true else anyTracked(r),
 }
@@ -600,6 +617,12 @@ def addSameRaw(a: Tensor, b: Tensor): Tensor = {
     out
 }
 
+verified def safeGetBool(arr: MutArray Bool, idx: Int): Bool =
+    if (idx >= 0 && idx < arrayLen(arr)) arrayGet(arr, idx) else false
+
+verified def safeSetBool(arr: MutArray Bool, idx: Int, v: Bool): Void =
+    if (idx >= 0 && idx < arrayLen(arr)) arraySet(arr, idx, v) else ()
+
 pub def runBackwardWithSeed(tp: Tape, loss: Tensor, seedGrad: Tensor): Vec (Option Tensor) = {
     let n = vecLen(tp.nodes);
     let grads = vecNew();
@@ -626,12 +649,12 @@ pub def runBackwardWithSeed(tp: Tape, loss: Tensor, seedGrad: Tensor): Vec (Opti
                                 if (inId >= 0 && inId < n) {
                                     match vecGet(grads, inId) {
                                         Some(Some(existing)) ->
-                                            if (arrayGet(owned, inId)) {
+                                            if (safeGetBool(owned, inId)) {
                                                 axpyInPlace(1.0, gIn, existing)
                                             } else {
                                                 let acc = addSameRaw(existing, gIn);
                                                 vecSet(grads, inId, Some(acc));
-                                                arraySet(owned, inId, true)
+                                                safeSetBool(owned, inId, true)
                                             },
                                         _ -> vecSet(grads, inId, Some(gIn)),
                                     }

@@ -28,7 +28,7 @@ pub concept StateDict a {
     def loadState(prefix: String, x: a, tbl: StrMap Tensor, errOut: Cell (Option String)): a
 }
 
-def joinKey(prefix: String, seg: String): String =
+verified def joinKey(prefix: String, seg: String): String =
     if (strLen(prefix) == 0) seg else prefix + "." + seg
 
 instance StateDict Tensor {
@@ -210,16 +210,20 @@ pub def saveSafetensors(path, model): forall m. (StateDict m) => (String, m) -> 
     }
 }
 
-def lookupObjField(fields: List (String, Value), key: String): Option Value = match fields {
+verified def lookupObjField(fields: List (String, Value), key: String): Option Value = match fields {
     Nil -> None,
     Cons((k, v), r) -> if (k == key) Some(v) else lookupObjField(r, key),
 }
 
-def parseIntList(vs: List Value): List Int = match vs {
+verified def parseIntList(vs: List Value): List Int = match vs {
     Nil -> Nil,
     Cons(VInt(n), r) -> Cons(i64ToInt(n), parseIntList(r)),
     Cons(_, r) -> parseIntList(r),
 }
+
+pub verified def validSafetensorsSlice(dataBase: Int, mmLen: Int64, sOff: Int64, eOff: Int64): Bool
+    ensures r -> r ==> (dataBase >= 8 && sOff >= intToI64(0) && eOff >= sOff && eOff <= mmLen - intToI64(dataBase))
+= dataBase >= 8 && intToI64(dataBase) <= mmLen && sOff >= intToI64(0) && eOff >= sOff && eOff <= mmLen - intToI64(dataBase)
 
 pub def loadSafetensors(path, template): forall m. (StateDict m) => (String, m) -> Result m String = {
     let res = withMmap(path, (mm: Mmap) -> {
@@ -227,7 +231,7 @@ pub def loadSafetensors(path, template): forall m. (StateDict m) => (String, m) 
             Err("Invalid safetensors file: shorter than 8-byte header length")
         } else {
             let hlen = ptrReadI64Le(mm.ptr, 0);
-            if (hlen <= intToI64(0) || intToI64(8) + hlen > mm.len) {
+            if (hlen <= intToI64(0) || hlen > intToI64(104857600) || intToI64(8) + hlen > mm.len) {
                 Err("Invalid safetensors header length")
             } else {
                 let hlenInt = i64ToInt(hlen);
@@ -244,12 +248,16 @@ pub def loadSafetensors(path, template): forall m. (StateDict m) => (String, m) 
                                     if (k != "__metadata__") {
                                         match (lookupObjField(meta, "shape"), lookupObjField(meta, "data_offsets")) {
                                             (Some(VArr(shVs)), Some(VArr(Cons(VInt(sOff), Cons(VInt(eOff), Nil))))) -> {
-                                                let sh = parseIntList(shVs);
-                                                let t = allocTensorOn(sh, Cpu);
-                                                let nb = eOff - sOff;
-                                                let srcPtr = ptrOffset(mm.ptr, dataBase + i64ToInt(sOff));
-                                                let _ = c_memcpy_to_scoped(t.buf, srcPtr, nb);
-                                                strMapInsert(tbl, k, t)
+                                                if (validSafetensorsSlice(dataBase, mm.len, sOff, eOff)) {
+                                                    let sh = parseIntList(shVs);
+                                                    let t = allocTensorOn(sh, Cpu);
+                                                    let nb = eOff - sOff;
+                                                    let expectedBytes = intToI64(t.numel) * intToI64(4);
+                                                    let copyBytes = if (nb < expectedBytes) nb else expectedBytes;
+                                                    let srcPtr = ptrOffset(mm.ptr, dataBase + i64ToInt(sOff));
+                                                    let _ = c_memcpy_to_scoped(t.buf, srcPtr, copyBytes);
+                                                    strMapInsert(tbl, k, t)
+                                                } else ()
                                             },
                                             _ -> (),
                                         }

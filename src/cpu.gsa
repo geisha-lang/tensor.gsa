@@ -195,6 +195,11 @@ pub def cpuLeakyReluBwd(a: ForeignPtr, gy: ForeignPtr, slope: Float32, gx: Forei
 // General N-D Broadcasting Binary Op & Unbroadcast Sum Reduction
 // ============================================================================
 
+// Safe integer div/mod helper: keeps divisor explicitly modeled in SMT across `withForeignPtr` closures.
+verified def safeDivModPos(x: Int, d: Int): (Int, Int)
+    ensures r -> match r { (c, nr) -> d <= 0 ==> (c == 0 && nr == x) }
+= if (d > 0) (x % d, x / d) else (0, x)
+
 pub def cpuBcastBinop(
     op: Int, ndim: Int, total: Int,
     outShape: ForeignPtr, aStrides: ForeignPtr, bStrides: ForeignPtr,
@@ -215,11 +220,12 @@ pub def cpuBcastBinop(
                                 while (cellGet(d) >= 0) {
                                     let doff = cellGet(d) * 4;
                                     let shd = scopedPtrReadI32Le(psh, doff);
-                                    let rcur = cellGet(rem);
-                                    let coord = rcur % shd;
-                                    cellSet(rem, rcur / shd);
-                                    cellSet(oa, cellGet(oa) + coord * scopedPtrReadI32Le(psa, doff));
-                                    cellSet(ob, cellGet(ob) + coord * scopedPtrReadI32Le(psb, doff));
+                                    if (shd > 0) {
+                                        let (coord, nextRem) = safeDivModPos(cellGet(rem), shd);
+                                        cellSet(rem, nextRem);
+                                        cellSet(oa, cellGet(oa) + coord * scopedPtrReadI32Le(psa, doff));
+                                        cellSet(ob, cellGet(ob) + coord * scopedPtrReadI32Le(psb, doff))
+                                    } else ();
                                     cellSet(d, cellGet(d) - 1)
                                 };
                                 let va = scopedPtrReadF32Le(pa, cellGet(oa) * 4);
@@ -257,10 +263,11 @@ pub def cpuBcastReduceSum(
                         while (cellGet(d) >= 0) {
                             let doff = cellGet(d) * 4;
                             let shd = scopedPtrReadI32Le(psh, doff);
-                            let rcur = cellGet(rem);
-                            let coord = rcur % shd;
-                            cellSet(rem, rcur / shd);
-                            cellSet(od, cellGet(od) + coord * scopedPtrReadI32Le(psd, doff));
+                            if (shd > 0) {
+                                let (coord, nextRem) = safeDivModPos(cellGet(rem), shd);
+                                cellSet(rem, nextRem);
+                                cellSet(od, cellGet(od) + coord * scopedPtrReadI32Le(psd, doff))
+                            } else ();
                             cellSet(d, cellGet(d) - 1)
                         };
                         let doff2 = cellGet(od) * 4;

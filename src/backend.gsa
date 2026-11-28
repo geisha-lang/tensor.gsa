@@ -9,13 +9,17 @@ pub data Device : Eq {
     Metal(Int),
 }
 
-pub def devKind(d: Device): Int = match d {
+pub verified def devKind(d: Device): Int
+    ensures r -> r >= 0 && r <= 2
+= match d {
     Cpu -> 0,
     Cuda(_) -> 1,
     Metal(_) -> 2,
 }
 
-pub def devId(d: Device): Int = match d {
+pub verified def devId(d: Device): Int
+    ensures r -> match d { Cpu -> r == 0, Cuda(i) -> r == i, Metal(i) -> r == i }
+= match d {
     Cpu -> 0,
     Cuda(i) -> i,
     Metal(i) -> i,

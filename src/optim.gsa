@@ -64,7 +64,7 @@ pub def clipGradNorm(grads, maxNorm): forall m. (Params m) => (m, Float) -> m = 
     }
 }
 
-pub def cosineLr(step: Int, warmupSteps: Int, totalSteps: Int, maxLr: Float, minLr: Float): Float =
+pub verified def cosineLr(step: Int, warmupSteps: Int, totalSteps: Int, maxLr: Float, minLr: Float): Float =
     if (step < warmupSteps && warmupSteps > 0) {
         maxLr * intToFloat(step + 1) / intToFloat(warmupSteps)
     } else if (step >= totalSteps) {
@@ -94,7 +94,7 @@ pub data AdamWConfig {
     weightDecay: Float,
 }
 
-pub def defaultAdamW(lr: Float): AdamWConfig =
+pub verified def defaultAdamW(lr: Float): AdamWConfig =
     AdamWConfig { lr: lr, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weightDecay: 0.01 }
 
 pub data AdamWState m {
@@ -233,7 +233,9 @@ pub data MuonConfig {
     auxLr: Float,
 }
 
-pub def defaultMuon(lr: Float): MuonConfig =
+pub verified def defaultMuon(lr: Float): MuonConfig
+    ensures r -> r.nsSteps == 5
+=
     MuonConfig { lr: lr, momentum: 0.95, weightDecay: 0.01, nsSteps: 5, auxLr: lr * 0.2 }
 
 pub data MuonState m {
