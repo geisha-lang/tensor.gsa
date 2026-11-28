@@ -565,6 +565,18 @@ def testContractRegressions(): Result Void String = {
     let rOvf = loadSafetensors(pOvf, tpl);
     let _ = removeFile(pOvf);
     let _ = assertTrue("contract_st_overflow_shape_err", isErrResult(rOvf))?;
+
+    let pF16 = "/tmp/tensor_gsa_bad_f16.safetensors";
+    writeRawSafetensors(pF16, "{\"w\":{\"dtype\":\"F16\",\"shape\":[2],\"data_offsets\":[0,4]}}", 4);
+    let rF16 = loadSafetensors(pF16, tpl);
+    let _ = removeFile(pF16);
+    let _ = assertTrue("contract_st_f16_rejected_err", isErrResult(rF16))?;
+
+    let pNoDtype = "/tmp/tensor_gsa_missing_dtype.safetensors";
+    writeRawSafetensors(pNoDtype, "{\"w\":{\"shape\":[2],\"data_offsets\":[0,8]}}", 8);
+    let rNoDtype = loadSafetensors(pNoDtype, tpl);
+    let _ = removeFile(pNoDtype);
+    let _ = assertTrue("contract_st_missing_dtype_err", isErrResult(rNoDtype))?;
     Ok(())
 }
 

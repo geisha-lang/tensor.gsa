@@ -11,7 +11,7 @@ use std.codec.{Value, VObj, VArr, VStr, VInt, object, array, strVal, i64Val, (:=
 use std.json.{parse, stringify, stringifyPretty}
 use sys.fs.{Mmap, writeFile, withMmap}
 use tensor.backend.{Device, Cpu}
-use tensor.tensor.{Tensor, allocTensorOn, zerosOn, toDevice, tensorDevice}
+use tensor.tensor.{Tensor, allocTensorOn, toDevice, tensorDevice}
 
 extern "fopen" def c_fopen(path: String, mode: String): Ptr
 extern "fclose" def c_fclose(fp: Ptr): Int
@@ -245,11 +245,10 @@ pub verified def parseShapeChecked(vs: List Value): Result (List Int, Int64) Str
     parseShapeCheckedRec(vs, Nil, intToI64(1))
 
 verified def dtypeElemBytes(meta: List (String, Value)): Result Int String = match lookupObjField(meta, "dtype") {
-    None -> Ok(4),
     Some(VStr(dt)) ->
         if (dt == "F32") Ok(4)
-        else if (dt == "F16" || dt == "BF16") Ok(2)
-        else Err("Unsupported safetensors dtype: " + dt),
+        else Err("Unsupported safetensors dtype (only F32 supported): " + dt),
+    None -> Err("Missing safetensors dtype field"),
     Some(_) -> Err("Invalid safetensors dtype field"),
 }
 
@@ -313,7 +312,7 @@ pub def loadSafetensors(path, template): forall m. (StateDict m) => (String, m) 
                                                         match safeMulI64Bound(numel64, intToI64(elemBytes), intToI64(2147483647)) {
                                                             Some(expectedBytes64) -> {
                                                                 if (validSafetensorsSlice(dataBase64, mm.len, sOff, eOff, expectedBytes64)) {
-                                                                    let t = if (elemBytes == 4) allocTensorOn(sh, Cpu) else zerosOn(sh, Cpu);
+                                                                    let t = allocTensorOn(sh, Cpu);
                                                                     let srcPtr = advancePtr64(mm.ptr, dataBase64 + sOff);
                                                                     let _ = c_memcpy_to_scoped(t.buf, srcPtr, expectedBytes64);
                                                                     strMapInsert(tbl, k, t)
