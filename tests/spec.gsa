@@ -8,6 +8,7 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listLen}
+use std.str.{strContains}
 use sys.fs.removeFile
 use sys.io.eprintLn
 use sys.proc.exit
@@ -63,8 +64,17 @@ def writeRawSafetensors(path: String, headerJson: String, payloadBytes: Int): Vo
     }
 }
 
-def isErrResult(r: Result a b): Bool = match r {
-    Err(_) -> true,
+data SingleWTensor : StateDict {
+    w: Tensor,
+}
+
+def isOkResult(r: Result a b): Bool = match r {
+    Ok(_) -> true,
+    Err(_) -> false,
+}
+
+def errContains(r: Result a String, sub: String): Bool = match r {
+    Err(msg) -> strContains(msg, sub),
     Ok(_) -> false,
 }
 
@@ -546,37 +556,58 @@ def testContractRegressions(): Result Void String = {
     };
     let _ = assertTrue("contract_bcast_rank_4096", bigBcastOk)?;
 
-    // Safetensors P1-1 regressions: short payload, negative dim, and overflowing shape must return Err
-    let tpl = zeros([2]);
+    // Safetensors P1-1 / P2-1 / P2-2 regressions: keyed template ("w"), positive control, exact error reasons, and 0-numel large shapes
+    let tpl = SingleWTensor { w: zeros([2]) };
+
+    let pPos = "/tmp/tensor_gsa_ok_w.safetensors";
+    writeRawSafetensors(pPos, "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}", 8);
+    let rPos = loadSafetensors(pPos, tpl);
+    let _ = removeFile(pPos);
+    let _ = assertTrue("contract_st_pos_w_ok", isOkResult(rPos))?;
+
     let pShort = "/tmp/tensor_gsa_bad_short.safetensors";
     writeRawSafetensors(pShort, "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}", 4);
     let rShort = loadSafetensors(pShort, tpl);
     let _ = removeFile(pShort);
-    let _ = assertTrue("contract_st_short_payload_err", isErrResult(rShort))?;
+    let _ = assertTrue("contract_st_short_payload_err", errContains(rShort, "data_offsets/byte length"))?;
 
     let pNeg = "/tmp/tensor_gsa_bad_neg.safetensors";
     writeRawSafetensors(pNeg, "{\"w\":{\"dtype\":\"F32\",\"shape\":[-1,2],\"data_offsets\":[0,0]}}", 0);
     let rNeg = loadSafetensors(pNeg, tpl);
     let _ = removeFile(pNeg);
-    let _ = assertTrue("contract_st_neg_dim_err", isErrResult(rNeg))?;
+    let _ = assertTrue("contract_st_neg_dim_err", errContains(rNeg, "dimension"))?;
 
     let pOvf = "/tmp/tensor_gsa_bad_ovf.safetensors";
     writeRawSafetensors(pOvf, "{\"w\":{\"dtype\":\"F32\",\"shape\":[1000000,1000000],\"data_offsets\":[0,0]}}", 0);
     let rOvf = loadSafetensors(pOvf, tpl);
     let _ = removeFile(pOvf);
-    let _ = assertTrue("contract_st_overflow_shape_err", isErrResult(rOvf))?;
+    let _ = assertTrue("contract_st_overflow_shape_err", errContains(rOvf, "overflow"))?;
 
     let pF16 = "/tmp/tensor_gsa_bad_f16.safetensors";
     writeRawSafetensors(pF16, "{\"w\":{\"dtype\":\"F16\",\"shape\":[2],\"data_offsets\":[0,4]}}", 4);
     let rF16 = loadSafetensors(pF16, tpl);
     let _ = removeFile(pF16);
-    let _ = assertTrue("contract_st_f16_rejected_err", isErrResult(rF16))?;
+    let _ = assertTrue("contract_st_f16_rejected_err", errContains(rF16, "Unsupported safetensors dtype"))?;
 
     let pNoDtype = "/tmp/tensor_gsa_missing_dtype.safetensors";
     writeRawSafetensors(pNoDtype, "{\"w\":{\"shape\":[2],\"data_offsets\":[0,8]}}", 8);
     let rNoDtype = loadSafetensors(pNoDtype, tpl);
     let _ = removeFile(pNoDtype);
-    let _ = assertTrue("contract_st_missing_dtype_err", isErrResult(rNoDtype))?;
+    let _ = assertTrue("contract_st_missing_dtype_err", errContains(rNoDtype, "Missing safetensors dtype"))?;
+
+    let pZ1 = "/tmp/tensor_gsa_zero_prefix.safetensors";
+    let tZ1 = SingleWTensor { w: zeros([32768, 32768, 0]) };
+    let _ = saveSafetensors(pZ1, tZ1)?;
+    let rZ1 = loadSafetensors(pZ1, tZ1)?;
+    let _ = removeFile(pZ1);
+    let _ = assertTrue("contract_st_zero_prefix_roundtrip", shapeEq(rZ1.w.shape, [32768, 32768, 0]) && rZ1.w.numel == 0)?;
+
+    let pZ2 = "/tmp/tensor_gsa_zero_large_dim.safetensors";
+    let tZ2 = SingleWTensor { w: zeros([536870912, 0]) };
+    let _ = saveSafetensors(pZ2, tZ2)?;
+    let rZ2 = loadSafetensors(pZ2, tZ2)?;
+    let _ = removeFile(pZ2);
+    let _ = assertTrue("contract_st_zero_large_dim_roundtrip", shapeEq(rZ2.w.shape, [536870912, 0]) && rZ2.w.numel == 0)?;
     Ok(())
 }
 

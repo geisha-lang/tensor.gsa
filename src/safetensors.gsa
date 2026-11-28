@@ -229,20 +229,34 @@ pub verified def safeMulI64Bound(a: Int64, b: Int64, maxVal: Int64): Option Int6
     }
     else None
 
-verified def parseShapeCheckedRec(vs: List Value, accRev: List Int, numelAcc: Int64): Result (List Int, Int64) String = match vs {
-    Nil -> Ok((listRev(accRev), numelAcc)),
+verified def parseShapeDimsRec(vs: List Value, accRev: List Int, hasZero: Bool): Result (List Int, Bool) String = match vs {
+    Nil -> Ok((listRev(accRev), hasZero)),
     Cons(VInt(d64), r) ->
-        if (d64 < intToI64(0) || d64 > intToI64(536870911))
+        if (d64 < intToI64(0) || d64 > intToI64(2147483647))
             Err("Invalid safetensors tensor dimension")
-        else match safeMulI64Bound(numelAcc, d64, intToI64(536870911)) {
-            Some(nextNumel) -> parseShapeCheckedRec(r, Cons(i64ToInt(d64), accRev), nextNumel),
-            None -> Err("Safetensors tensor element count overflow"),
-        },
+        else
+            parseShapeDimsRec(r, Cons(i64ToInt(d64), accRev), hasZero || d64 == intToI64(0)),
     Cons(_, _) -> Err("Invalid non-integer dimension in safetensors shape"),
 }
 
+verified def mulDimsBoundRec(dims: List Int, numelAcc: Int64): Result Int64 String = match dims {
+    Nil -> Ok(numelAcc),
+    Cons(d, r) -> match safeMulI64Bound(numelAcc, intToI64(d), intToI64(536870911)) {
+        Some(nextNumel) -> mulDimsBoundRec(r, nextNumel),
+        None -> Err("Safetensors tensor element count overflow"),
+    },
+}
+
 pub verified def parseShapeChecked(vs: List Value): Result (List Int, Int64) String =
-    parseShapeCheckedRec(vs, Nil, intToI64(1))
+    match parseShapeDimsRec(vs, Nil, false) {
+        Err(msg) -> Err(msg),
+        Ok((sh, hasZero)) ->
+            if (hasZero) Ok((sh, intToI64(0)))
+            else match mulDimsBoundRec(sh, intToI64(1)) {
+                Ok(numel64) -> Ok((sh, numel64)),
+                Err(msg) -> Err(msg),
+            },
+    }
 
 verified def dtypeElemBytes(meta: List (String, Value)): Result Int String = match lookupObjField(meta, "dtype") {
     Some(VStr(dt)) ->
