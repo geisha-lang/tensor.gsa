@@ -8,7 +8,7 @@ use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet, vecToList}
 use std.map.{StrMap, strMapNew, strMapInsert, strMapGet}
 use std.str.intToStr
 use std.codec.{Value, VObj, VArr, VStr, VInt, object, array, strVal, i64Val, (:=)}
-use std.json.{parse, stringify, stringifyPretty}
+use json.{parse, stringify, stringifyPretty}
 use sys.fs.{Mmap, writeFile, withMmap}
 use tensor.backend.{Device, Cpu}
 use tensor.tensor.{Tensor, allocTensorOn, toDevice, tensorDevice}
