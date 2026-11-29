@@ -28,7 +28,7 @@ pub concept StateDict a {
     def loadState(prefix: String, x: a, tbl: StrMap Tensor, errOut: Cell (Option String)): a
 }
 
-def joinKey(prefix: String, seg: String): String =
+verified def joinKey(prefix: String, seg: String): String =
     if (strLen(prefix) == 0) seg else prefix + "." + seg
 
 instance StateDict Tensor {
@@ -210,15 +210,91 @@ pub def saveSafetensors(path, model): forall m. (StateDict m) => (String, m) -> 
     }
 }
 
-def lookupObjField(fields: List (String, Value), key: String): Option Value = match fields {
+verified def lookupObjField(fields: List (String, Value), key: String): Option Value = match fields {
     Nil -> None,
     Cons((k, v), r) -> if (k == key) Some(v) else lookupObjField(r, key),
 }
 
-def parseIntList(vs: List Value): List Int = match vs {
-    Nil -> Nil,
-    Cons(VInt(n), r) -> Cons(i64ToInt(n), parseIntList(r)),
-    Cons(_, r) -> parseIntList(r),
+pub verified def safeMulI64Bound(a: Int64, b: Int64, maxVal: Int64): Option Int64
+    ensures r -> match r {
+        Some(v) -> a >= intToI64(0) && b >= intToI64(0) && v >= intToI64(0) && v <= maxVal,
+        None -> true,
+    }
+=
+    if (a < intToI64(0) || b < intToI64(0) || maxVal < intToI64(0)) None
+    else if (a == intToI64(0) || b == intToI64(0)) Some(intToI64(0))
+    else if (a <= maxVal / b) {
+        let prod = a * b;
+        if (prod >= intToI64(0) && prod <= maxVal) Some(prod) else None
+    }
+    else None
+
+verified def parseShapeDimsRec(vs: List Value, accRev: List Int, hasZero: Bool): Result (List Int, Bool) String = match vs {
+    Nil -> Ok((listRev(accRev), hasZero)),
+    Cons(VInt(d64), r) ->
+        if (d64 < intToI64(0) || d64 > intToI64(2147483647))
+            Err("Invalid safetensors tensor dimension")
+        else
+            parseShapeDimsRec(r, Cons(i64ToInt(d64), accRev), hasZero || d64 == intToI64(0)),
+    Cons(_, _) -> Err("Invalid non-integer dimension in safetensors shape"),
+}
+
+verified def mulDimsBoundRec(dims: List Int, numelAcc: Int64): Result Int64 String = match dims {
+    Nil -> Ok(numelAcc),
+    Cons(d, r) -> match safeMulI64Bound(numelAcc, intToI64(d), intToI64(536870911)) {
+        Some(nextNumel) -> mulDimsBoundRec(r, nextNumel),
+        None -> Err("Safetensors tensor element count overflow"),
+    },
+}
+
+pub verified def parseShapeChecked(vs: List Value): Result (List Int, Int64) String =
+    match parseShapeDimsRec(vs, Nil, false) {
+        Err(msg) -> Err(msg),
+        Ok((sh, hasZero)) ->
+            if (hasZero) Ok((sh, intToI64(0)))
+            else match mulDimsBoundRec(sh, intToI64(1)) {
+                Ok(numel64) -> Ok((sh, numel64)),
+                Err(msg) -> Err(msg),
+            },
+    }
+
+verified def dtypeElemBytes(meta: List (String, Value)): Result Int String = match lookupObjField(meta, "dtype") {
+    Some(VStr(dt)) ->
+        if (dt == "F32") Ok(4)
+        else Err("Unsupported safetensors dtype (only F32 supported): " + dt),
+    None -> Err("Missing safetensors dtype field"),
+    Some(_) -> Err("Invalid safetensors dtype field"),
+}
+
+pub verified def validSafetensorsSlice(dataBase: Int64, mmLen: Int64, sOff: Int64, eOff: Int64, expectedBytes: Int64): Bool
+    ensures r -> r ==> (
+        dataBase >= intToI64(8) &&
+        dataBase <= mmLen &&
+        sOff >= intToI64(0) &&
+        eOff >= sOff &&
+        eOff <= mmLen - dataBase &&
+        expectedBytes >= intToI64(0) &&
+        eOff - sOff == expectedBytes
+    )
+=
+    dataBase >= intToI64(8) &&
+    dataBase <= mmLen &&
+    sOff >= intToI64(0) &&
+    eOff >= sOff &&
+    eOff <= mmLen - dataBase &&
+    expectedBytes >= intToI64(0) &&
+    eOff - sOff == expectedBytes
+
+def advancePtr64(p: Ptr, off: Int64): Ptr = {
+    let cur = cellNew(p);
+    let rem = cellNew(off);
+    let step = intToI64(1073741824);
+    while (cellGet(rem) > step) {
+        cellSet(cur, ptrOffset(cellGet(cur), 1073741824));
+        cellSet(rem, cellGet(rem) - step)
+    };
+    if (cellGet(rem) > intToI64(0)) ptrOffset(cellGet(cur), i64ToInt(cellGet(rem)))
+    else cellGet(cur)
 }
 
 pub def loadSafetensors(path, template): forall m. (StateDict m) => (String, m) -> Result m String = {
@@ -227,31 +303,45 @@ pub def loadSafetensors(path, template): forall m. (StateDict m) => (String, m) 
             Err("Invalid safetensors file: shorter than 8-byte header length")
         } else {
             let hlen = ptrReadI64Le(mm.ptr, 0);
-            if (hlen <= intToI64(0) || intToI64(8) + hlen > mm.len) {
+            if (hlen <= intToI64(0) || hlen > intToI64(104857600) || hlen > mm.len - intToI64(8)) {
                 Err("Invalid safetensors header length")
             } else {
                 let hlenInt = i64ToInt(hlen);
                 let headerStr = ptrSliceToString(ptrOffset(mm.ptr, 8), hlenInt);
-                let dataBase = 8 + hlenInt;
+                let dataBase64 = intToI64(8) + hlen;
                 match parse(headerStr) {
                     Err(e) -> Err("Safetensors JSON header error: " + e),
                     Ok(VObj(entries)) -> {
                         let tbl = strMapNew();
+                        let parseErr: Cell (Option String) = cellNew(None);
                         let cur = cellNew(entries);
-                        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                        while (match cellGet(cur) { Nil -> false, _ -> match cellGet(parseErr) { None -> true, Some(_) -> false } }) {
                             match cellGet(cur) {
                                 Cons((k, VObj(meta)), r) -> {
                                     if (k != "__metadata__") {
                                         match (lookupObjField(meta, "shape"), lookupObjField(meta, "data_offsets")) {
                                             (Some(VArr(shVs)), Some(VArr(Cons(VInt(sOff), Cons(VInt(eOff), Nil))))) -> {
-                                                let sh = parseIntList(shVs);
-                                                let t = allocTensorOn(sh, Cpu);
-                                                let nb = eOff - sOff;
-                                                let srcPtr = ptrOffset(mm.ptr, dataBase + i64ToInt(sOff));
-                                                let _ = c_memcpy_to_scoped(t.buf, srcPtr, nb);
-                                                strMapInsert(tbl, k, t)
+                                                match (parseShapeChecked(shVs), dtypeElemBytes(meta)) {
+                                                    (Ok((sh, numel64)), Ok(elemBytes)) -> {
+                                                        match safeMulI64Bound(numel64, intToI64(elemBytes), intToI64(2147483647)) {
+                                                            Some(expectedBytes64) -> {
+                                                                if (validSafetensorsSlice(dataBase64, mm.len, sOff, eOff, expectedBytes64)) {
+                                                                    let t = allocTensorOn(sh, Cpu);
+                                                                    let srcPtr = advancePtr64(mm.ptr, dataBase64 + sOff);
+                                                                    let _ = c_memcpy_to_scoped(t.buf, srcPtr, expectedBytes64);
+                                                                    strMapInsert(tbl, k, t)
+                                                                } else {
+                                                                    cellSet(parseErr, Some("Invalid safetensors data_offsets/byte length for tensor: " + k))
+                                                                }
+                                                            },
+                                                            None -> cellSet(parseErr, Some("Safetensors tensor byte size exceeds 2 GiB limit: " + k)),
+                                                        }
+                                                    },
+                                                    (Err(msg), _) -> cellSet(parseErr, Some(msg + " (" + k + ")")),
+                                                    (_, Err(msg)) -> cellSet(parseErr, Some(msg + " (" + k + ")")),
+                                                }
                                             },
-                                            _ -> (),
+                                            _ -> cellSet(parseErr, Some("Invalid safetensors tensor metadata for key: " + k)),
                                         }
                                     } else ();
                                     cellSet(cur, r)
@@ -260,11 +350,16 @@ pub def loadSafetensors(path, template): forall m. (StateDict m) => (String, m) 
                                 Nil -> (),
                             }
                         };
-                        let errCell = cellNew(None);
-                        let restored = loadState("", template, tbl, errCell);
-                        match cellGet(errCell) {
+                        match cellGet(parseErr) {
                             Some(msg) -> Err(msg),
-                            None -> Ok(restored),
+                            None -> {
+                                let errCell = cellNew(None);
+                                let restored = loadState("", template, tbl, errCell);
+                                match cellGet(errCell) {
+                                    Some(msg) -> Err(msg),
+                                    None -> Ok(restored),
+                                }
+                            },
                         }
                     },
                     Ok(_) -> Err("Safetensors header root is not a JSON object"),

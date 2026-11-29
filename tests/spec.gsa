@@ -8,22 +8,24 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listLen}
+use std.str.{strContains}
 use sys.fs.removeFile
 use sys.io.eprintLn
 use sys.proc.exit
 
-use tensor.backend.{Cpu, Metal, Cuda}
+use tensor.backend.{Cpu, Metal, Cuda, devKind, devId}
 use tensor.metal.metalAvailable
 use tensor.cuda.cudaDeviceCount
 use tensor.tensor.{
     Tensor, fromList, fromI32List, fromI32ListOn, randnOn, zeros, ones, toDevice, getAt, item,
-    shapeEq, tryBroadcastShape, axpyInPlace
+    shapeProd, shapeEq, normalizeAxis, tryBroadcastShape, broadcastStrides, axpyInPlace
 }
 use tensor.ops.{
     add, sub, mul, divT, scale, addScalar, silu, gelu, sigmoid, exp, log, square, clamp, softplus, reshape,
     rmsNorm, layerNorm, l2NormLast, softmax, logSumExpLast, rope, transpose2d,
     crossEntropy, crossEntropyIgnore, fusedLinearCrossEntropyChunked, mseLoss, matmul, matmulNT,
-    sliceAxis, chunkAxis, catAxis, padAxis, sumAll, sumAxis, maxAxis, meanAxis, meanAll, l2NormFloat
+    sliceAxis, chunkAxis, catAxis, padAxis, sumAll, sumAxis, maxAxis, meanAxis, meanAll, l2NormFloat,
+    safeDivRows, checkPositiveDim
 }
 use tensor.jit.{jit1, jit2, jitCompileCount, jitCacheHits, checkpoint, clearJitCaches}
 use tensor.ad.{Params, valueAndGrad, tryValueAndGrad, paramCount}
@@ -34,7 +36,46 @@ use tensor.optim.{
 }
 use tensor.safetensors.{
     StateDict, stateDictList, saveSafetensors, loadSafetensors,
-    HfLlamaConfig, saveHfLlamaConfig
+    HfLlamaConfig, saveHfLlamaConfig, validSafetensorsSlice, safeMulI64Bound
+}
+
+extern "fopen" def t_fopen(path: String, mode: String): Ptr
+extern "fclose" def t_fclose(fp: Ptr): Int
+extern "fwrite" def t_fwrite_buf(buf: ScopedPtr, sz: Int64, n: Int64, fp: Ptr): Int64
+extern "fwrite" def t_fwrite_str(buf: String, sz: Int64, n: Int64, fp: Ptr): Int64
+
+def writeRawSafetensors(path: String, headerJson: String, payloadBytes: Int): Void = {
+    let fp = t_fopen(path, "wb");
+    if (ptrIsNull(fp)) ()
+    else {
+        let hlen = intToI64(strLen(headerJson));
+        let _ = withAlloca(8, (sp) -> {
+            scopedPtrWriteI64Le(sp, intToI64(0), hlen);
+            t_fwrite_buf(sp, intToI64(1), intToI64(8), fp)
+        });
+        let _ = t_fwrite_str(headerJson, intToI64(1), hlen, fp);
+        if (payloadBytes > 0) {
+            let buf = foreignPtrAlloc(intToI64(payloadBytes));
+            let _ = t_fwrite_buf(buf, intToI64(1), intToI64(payloadBytes), fp);
+            ()
+        } else ();
+        let _ = t_fclose(fp);
+        ()
+    }
+}
+
+data SingleWTensor : StateDict {
+    w: Tensor,
+}
+
+def isOkResult(r: Result a b): Bool = match r {
+    Ok(_) -> true,
+    Err(_) -> false,
+}
+
+def errContains(r: Result a String, sub: String): Bool = match r {
+    Err(msg) -> strContains(msg, sub),
+    Ok(_) -> false,
 }
 
 def absF(x: Float): Float = if (x < 0.0) -x else x
@@ -45,6 +86,11 @@ def assertTrue(label: String, ok: Bool): Result Void String =
 def hasKey(xs: List (String, Tensor), target: String): Bool = match xs {
     Nil -> false,
     Cons((k, _), r) -> if (k == target) true else hasKey(r, target),
+}
+
+def countEntries(xs: List (String, Tensor)): Int = match xs {
+    Nil -> 0,
+    Cons(_, r) -> 1 + countEntries(r),
 }
 
 // 1. Broadcasting arithmetic + backward grad check
@@ -227,7 +273,7 @@ def testSafetensorsRoundtrip(trained: CausalLM): Result Void String = {
     let stPath = "/tmp/tensor_gsa_spec_model.safetensors";
     let cfgPath = "/tmp/tensor_gsa_spec_config.json";
     let nSaved = saveSafetensors(stPath, trained)?;
-    let _ = assertTrue("saved_tensor_count", nSaved == listLen(sd))?;
+    let _ = assertTrue("saved_tensor_count", nSaved == countEntries(sd))?;
     let _ = saveHfLlamaConfig(cfgPath, HfLlamaConfig {
         vocabSize: 16, hiddenSize: 32, intermediateSize: 64,
         numHiddenLayers: 2, numAttentionHeads: 4, rmsNormEps: 1.0e-5, ropeTheta: 10000.0,
@@ -481,6 +527,90 @@ def testAstraRegressions(): Result Void String = {
     Ok(())
 }
 
+def testContractRegressions(): Result Void String = {
+    let _ = assertTrue("contract_shape_prod_empty", shapeProd(Nil) == 1)?;
+    let _ = assertTrue("contract_shape_prod_2x3x4", shapeProd([2, 3, 4]) == 24)?;
+    let _ = assertTrue("contract_normalize_axis_neg", normalizeAxis(4, -1) == 3)?;
+    let _ = assertTrue("contract_normalize_axis_pos", normalizeAxis(4, 1) == 1)?;
+    let _ = assertTrue("contract_bcast_strides_row", shapeEq(broadcastStrides([1, 3], [2, 3]), [0, 1]))?;
+    let _ = assertTrue("contract_bcast_strides_col", shapeEq(broadcastStrides([2, 1], [2, 3]), [1, 0]))?;
+    let _ = assertTrue("contract_safe_div_rows_pos", safeDivRows(12, 4) == 3)?;
+    let _ = assertTrue("contract_safe_div_rows_zero", safeDivRows(12, 0) == 0 && safeDivRows(12, -2) == 0)?;
+    let _ = assertTrue("contract_check_pos_dim", checkPositiveDim(4) && !checkPositiveDim(0) && !checkPositiveDim(-1))?;
+    let _ = assertTrue("contract_st_slice_valid", validSafetensorsSlice(intToI64(64), intToI64(128), intToI64(0), intToI64(64), intToI64(64)))?;
+    let _ = assertTrue("contract_st_slice_mismatch", !validSafetensorsSlice(intToI64(64), intToI64(128), intToI64(0), intToI64(4), intToI64(8)))?;
+    let _ = assertTrue("contract_st_slice_oob", !validSafetensorsSlice(intToI64(64), intToI64(128), intToI64(0), intToI64(65), intToI64(65)))?;
+    let _ = assertTrue("contract_st_mul_overflow", match safeMulI64Bound(intToI64(1000000), intToI64(1000000), intToI64(536870911)) { None -> true, Some(_) -> false })?;
+    let _ = assertTrue("contract_dev_kind_id", devKind(Cpu) == 0 && devKind(Cuda(1)) == 1 && devId(Metal(2)) == 2)?;
+
+    // High-rank (4096) O(rank) broadcast padding & strides regression
+    let bigSh = cellNew(Nil);
+    let ri = cellNew(0);
+    while (cellGet(ri) < 4096) {
+        cellSet(bigSh, Cons(1, cellGet(bigSh)));
+        cellSet(ri, cellGet(ri) + 1)
+    };
+    let bigBcastOk = match tryBroadcastShape([1], cellGet(bigSh)) {
+        Some(outSh) -> listLen(outSh) == 4096 && listLen(broadcastStrides([1], outSh)) == 4096,
+        None -> false,
+    };
+    let _ = assertTrue("contract_bcast_rank_4096", bigBcastOk)?;
+
+    // Safetensors P1-1 / P2-1 / P2-2 regressions: keyed template ("w"), positive control, exact error reasons, and 0-numel large shapes
+    let tpl = SingleWTensor { w: zeros([2]) };
+
+    let pPos = "/tmp/tensor_gsa_ok_w.safetensors";
+    writeRawSafetensors(pPos, "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}", 8);
+    let rPos = loadSafetensors(pPos, tpl);
+    let _ = removeFile(pPos);
+    let _ = assertTrue("contract_st_pos_w_ok", isOkResult(rPos))?;
+
+    let pShort = "/tmp/tensor_gsa_bad_short.safetensors";
+    writeRawSafetensors(pShort, "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}", 4);
+    let rShort = loadSafetensors(pShort, tpl);
+    let _ = removeFile(pShort);
+    let _ = assertTrue("contract_st_short_payload_err", errContains(rShort, "data_offsets/byte length"))?;
+
+    let pNeg = "/tmp/tensor_gsa_bad_neg.safetensors";
+    writeRawSafetensors(pNeg, "{\"w\":{\"dtype\":\"F32\",\"shape\":[-1,2],\"data_offsets\":[0,0]}}", 0);
+    let rNeg = loadSafetensors(pNeg, tpl);
+    let _ = removeFile(pNeg);
+    let _ = assertTrue("contract_st_neg_dim_err", errContains(rNeg, "dimension"))?;
+
+    let pOvf = "/tmp/tensor_gsa_bad_ovf.safetensors";
+    writeRawSafetensors(pOvf, "{\"w\":{\"dtype\":\"F32\",\"shape\":[1000000,1000000],\"data_offsets\":[0,0]}}", 0);
+    let rOvf = loadSafetensors(pOvf, tpl);
+    let _ = removeFile(pOvf);
+    let _ = assertTrue("contract_st_overflow_shape_err", errContains(rOvf, "overflow"))?;
+
+    let pF16 = "/tmp/tensor_gsa_bad_f16.safetensors";
+    writeRawSafetensors(pF16, "{\"w\":{\"dtype\":\"F16\",\"shape\":[2],\"data_offsets\":[0,4]}}", 4);
+    let rF16 = loadSafetensors(pF16, tpl);
+    let _ = removeFile(pF16);
+    let _ = assertTrue("contract_st_f16_rejected_err", errContains(rF16, "Unsupported safetensors dtype"))?;
+
+    let pNoDtype = "/tmp/tensor_gsa_missing_dtype.safetensors";
+    writeRawSafetensors(pNoDtype, "{\"w\":{\"shape\":[2],\"data_offsets\":[0,8]}}", 8);
+    let rNoDtype = loadSafetensors(pNoDtype, tpl);
+    let _ = removeFile(pNoDtype);
+    let _ = assertTrue("contract_st_missing_dtype_err", errContains(rNoDtype, "Missing safetensors dtype"))?;
+
+    let pZ1 = "/tmp/tensor_gsa_zero_prefix.safetensors";
+    let tZ1 = SingleWTensor { w: zeros([32768, 32768, 0]) };
+    let _ = saveSafetensors(pZ1, tZ1)?;
+    let rZ1 = loadSafetensors(pZ1, tZ1)?;
+    let _ = removeFile(pZ1);
+    let _ = assertTrue("contract_st_zero_prefix_roundtrip", shapeEq(rZ1.w.shape, [32768, 32768, 0]) && rZ1.w.numel == 0)?;
+
+    let pZ2 = "/tmp/tensor_gsa_zero_large_dim.safetensors";
+    let tZ2 = SingleWTensor { w: zeros([536870912, 0]) };
+    let _ = saveSafetensors(pZ2, tZ2)?;
+    let rZ2 = loadSafetensors(pZ2, tZ2)?;
+    let _ = removeFile(pZ2);
+    let _ = assertTrue("contract_st_zero_large_dim_roundtrip", shapeEq(rZ2.w.shape, [536870912, 0]) && rZ2.w.numel == 0)?;
+    Ok(())
+}
+
 def runAll(): Result Void String = {
     let _ = testBroadcasting()?;
     let _ = testUniversalOps()?;
@@ -492,6 +622,7 @@ def runAll(): Result Void String = {
     let _ = testCudaGpu()?;
     let _ = testJitAndCheckpoint()?;
     let _ = testAstraRegressions()?;
+    let _ = testContractRegressions()?;
     Ok(())
 }
 
