@@ -75,9 +75,10 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
+          geisha fetch
           geisha check
           geisha verify
-          geisha verify --pkg tensor=src --src-root src tests/spec.gsa
+          geisha verify --src-root . tests/spec.gsa
           geisha doc tensor.tensor >/dev/null
           geisha doc tensor.ops >/dev/null
           geisha test

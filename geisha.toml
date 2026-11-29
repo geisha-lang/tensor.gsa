@@ -3,6 +3,9 @@ version = "0.2.0"
 src_dir = "src"
 tests = ["tests/spec.gsa"]
 
+[deps]
+json = { git = "github.com/geisha-lang/json.gsa", version = "0.1.0" }
+
 [target.native]
 c_sources = ["native/cuda_weak_stubs.c"]
 c_flags = ["-O2"]
