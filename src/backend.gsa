@@ -2,6 +2,7 @@
 // ZERO custom C files for CPU: calls Apple Accelerate / OpenBLAS `cblas_sgemm` directly!
 
 use std.generic
+use std.option.{Option, Some, None}
 
 pub data Device : Eq {
     Cpu,
@@ -34,7 +35,7 @@ extern noalloc "cblas_sgemm" def c_cblas_sgemm(
     beta: Float32, c: ScopedPtr, ldc: Int
 ): Void
 
-extern "dlopen" def c_dlopen(path: String, flags: Int): Ptr
+extern "dlopen" def c_dlopen(path: String, flags: Int): Option Ptr
 extern "dlclose" def c_dlclose(h: Ptr): Int
 
 pub def sgemmCpu(
@@ -88,13 +89,12 @@ pub def bgemmCpu(
         )
     }
 
-pub def cudaAvailable(): Bool = {
-    let h = c_dlopen("libcudart.so", 1);
-    if (ptrIsNull(h)) false
-    else {
+pub def cudaAvailable(): Bool = match c_dlopen("libcudart.so", 1) {
+    None -> false,
+    Some(h) -> {
         let _ = c_dlclose(h);
         true
-    }
+    },
 }
 
 pub def autoDevice(): Device = if (cudaAvailable()) Cuda(0) else Cpu

@@ -13,7 +13,7 @@ use sys.fs.{Mmap, writeFile, withMmap}
 use tensor.backend.{Device, Cpu}
 use tensor.tensor.{Tensor, allocTensorOn, toDevice, tensorDevice}
 
-extern "fopen" def c_fopen(path: String, mode: String): Ptr
+extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
 extern "fclose" def c_fclose(fp: Ptr): Int
 extern "fwrite" def c_fwrite_buf(buf: ScopedPtr, sz: Int64, n: Int64, fp: Ptr): Int64
 extern "fwrite" def c_fwrite_str(buf: String, sz: Int64, n: Int64, fp: Ptr): Int64
@@ -183,30 +183,30 @@ pub def saveSafetensors(path, model): forall m. (StateDict m) => (String, m) -> 
     };
     let headerJson = stringify(object(listRev(cellGet(headerFields))));
     let headerLen = intToI64(strLen(headerJson));
-    let fp = c_fopen(path, "wb");
-    if (ptrIsNull(fp)) {
-        Err("Failed to open safetensors file for write: " + path)
-    } else {
-        let _ = withAlloca(8, (sp) -> {
-            scopedPtrWriteI64Le(sp, intToI64(0), headerLen);
-            c_fwrite_buf(sp, intToI64(1), intToI64(8), fp)
-        });
-        let _ = c_fwrite_str(headerJson, intToI64(1), headerLen, fp);
-        let i = cellNew(0);
-        let count = vecLen(hostTensors);
-        while (cellGet(i) < count) {
-            match vecGet(hostTensors, cellGet(i)) {
-                Some(ht) -> {
-                    let nb = intToI64(ht.numel) * intToI64(4);
-                    let _ = c_fwrite_buf(ht.buf, intToI64(1), nb, fp);
-                    ()
-                },
-                None -> (),
+    match c_fopen(path, "wb") {
+        None -> Err("Failed to open safetensors file for write: " + path),
+        Some(fp) -> {
+            let _ = withAlloca(8, (sp) -> {
+                scopedPtrWriteI64Le(sp, intToI64(0), headerLen);
+                c_fwrite_buf(sp, intToI64(1), intToI64(8), fp)
+            });
+            let _ = c_fwrite_str(headerJson, intToI64(1), headerLen, fp);
+            let i = cellNew(0);
+            let count = vecLen(hostTensors);
+            while (cellGet(i) < count) {
+                match vecGet(hostTensors, cellGet(i)) {
+                    Some(ht) -> {
+                        let nb = intToI64(ht.numel) * intToI64(4);
+                        let _ = c_fwrite_buf(ht.buf, intToI64(1), nb, fp);
+                        ()
+                    },
+                    None -> (),
+                };
+                cellSet(i, cellGet(i) + 1)
             };
-            cellSet(i, cellGet(i) + 1)
-        };
-        let _ = c_fclose(fp);
-        Ok(count)
+            let _ = c_fclose(fp);
+            Ok(count)
+        },
     }
 }
 

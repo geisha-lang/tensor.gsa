@@ -39,30 +39,30 @@ use tensor.safetensors.{
     HfLlamaConfig, saveHfLlamaConfig, validSafetensorsSlice, safeMulI64Bound
 }
 
-extern "fopen" def t_fopen(path: String, mode: String): Ptr
+extern "fopen" def t_fopen(path: String, mode: String): Option Ptr
 extern "fclose" def t_fclose(fp: Ptr): Int
 extern "fwrite" def t_fwrite_buf(buf: ScopedPtr, sz: Int64, n: Int64, fp: Ptr): Int64
 extern "fwrite" def t_fwrite_str(buf: String, sz: Int64, n: Int64, fp: Ptr): Int64
 
-def writeRawSafetensors(path: String, headerJson: String, payloadBytes: Int): Void = {
-    let fp = t_fopen(path, "wb");
-    if (ptrIsNull(fp)) ()
-    else {
-        let hlen = intToI64(strLen(headerJson));
-        let _ = withAlloca(8, (sp) -> {
-            scopedPtrWriteI64Le(sp, intToI64(0), hlen);
-            t_fwrite_buf(sp, intToI64(1), intToI64(8), fp)
-        });
-        let _ = t_fwrite_str(headerJson, intToI64(1), hlen, fp);
-        if (payloadBytes > 0) {
-            let buf = foreignPtrAlloc(intToI64(payloadBytes));
-            let _ = t_fwrite_buf(buf, intToI64(1), intToI64(payloadBytes), fp);
+def writeRawSafetensors(path: String, headerJson: String, payloadBytes: Int): Void =
+    match t_fopen(path, "wb") {
+        None -> (),
+        Some(fp) -> {
+            let hlen = intToI64(strLen(headerJson));
+            let _ = withAlloca(8, (sp) -> {
+                scopedPtrWriteI64Le(sp, intToI64(0), hlen);
+                t_fwrite_buf(sp, intToI64(1), intToI64(8), fp)
+            });
+            let _ = t_fwrite_str(headerJson, intToI64(1), hlen, fp);
+            if (payloadBytes > 0) {
+                let buf = foreignPtrAlloc(intToI64(payloadBytes));
+                let _ = t_fwrite_buf(buf, intToI64(1), intToI64(payloadBytes), fp);
+                ()
+            } else ();
+            let _ = t_fclose(fp);
             ()
-        } else ();
-        let _ = t_fclose(fp);
-        ()
+        },
     }
-}
 
 data SingleWTensor : StateDict {
     w: Tensor,
