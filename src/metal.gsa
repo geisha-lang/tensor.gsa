@@ -12,6 +12,7 @@
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
+use sys.ffi.dlSym
 
 // ============================================================================
 // Direct Objective-C Runtime & Metal C ABI Bindings
@@ -22,7 +23,6 @@ extern "objc_getClass" def c_objc_class(name: String): Ptr
 extern "sel_registerName" def c_sel(name: String): Ptr
 extern "objc_autoreleasePoolPush" def c_pool_push(): Ptr
 extern "objc_autoreleasePoolPop" def c_pool_pop(pool: Ptr): Void
-extern "dlsym" def c_dlsym(handle: Ptr, sym: String): Ptr
 
 // Typed ARM64 `objc_msgSend` signatures (no varargs, exact AAPCS64 register ABI)
 extern "objc_msgSend" def msg0(obj: Ptr, sel: Ptr): Ptr
@@ -224,9 +224,10 @@ def getMetalCtx(): Option MetalCtx =
             let queue = msg0(dev, c_sel("newCommandQueue"));
             let srcNs = nsString(mslSource());
             let lib = msg3_ppp(dev, c_sel("newLibraryWithSource:options:error:"), srcNs, ptrNull(), ptrNull());
-            // macOS RTLD_DEFAULT = (void*)-2
-            let rtldDefault = ptrOffset(ptrNull(), -2);
-            let relFn = c_dlsym(rtldDefault, "objc_release");
+            let relFn = match dlSym(ptrNull(), "objc_release") {
+                Some(p) -> p,
+                None -> ptrNull(),
+            };
             let ctx = MetalCtx {
                 device: dev,
                 queue: queue,
@@ -272,8 +273,10 @@ pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void =
         let _ = msg0(queue, c_sel("retain"));
         let srcNs = nsString(mslSource());
         let lib = msg3_ppp(dev, c_sel("newLibraryWithSource:options:error:"), srcNs, ptrNull(), ptrNull());
-        let rtldDefault = ptrOffset(ptrNull(), -2);
-        let relFn = c_dlsym(rtldDefault, "objc_release");
+        let relFn = match dlSym(ptrNull(), "objc_release") {
+            Some(p) -> p,
+            None -> ptrNull(),
+        };
         let ctx = MetalCtx {
             device: dev,
             queue: queue,
