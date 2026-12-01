@@ -76,7 +76,7 @@ pub def jitRecordNode(tr: JitTrace, op: IrOp, sh: List Int, dev: Device): Tensor
     let id = vecLen(tr.nodes);
     vecPush(tr.nodes, op);
     Tensor {
-        buf: foreignPtrNew(ptrNull(), ptrNull(), intToI64(0)),
+        buf: foreignPtrBorrowed(ptrAllocBytes(1)),
         gpuBuf: None,
         shape: sh,
         numel: shapeProd(sh),

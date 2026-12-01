@@ -417,84 +417,92 @@ def tryExecuteTrace(tr: JitTrace, symOut: Tensor): Option Tensor = {
     if (isCuda(symOut.device)) {
         let dev = devId(symOut.device);
         let sig = intToStr(dev) + ":" + buildTraceSignature(tr, symOut.irId);
-        let kfn = match strMapGet(cellGet(gJitCudaKernels), sig) {
+        let kfnOpt = match strMapGet(cellGet(gJitCudaKernels), sig) {
             Some(cached) -> {
                 cellSet(gJitCacheHits, cellGet(gJitCacheHits) + 1);
-                cached
+                Some(cached)
             },
             None -> {
                 if (cellGet(gJitCudaCount) >= gJitCacheMaxEntries) clearJitCaches() else ();
                 let src = emitCudaKernel(tr, symOut.irId);
-                let compiled = cudaJitCompile(dev, src, "k_jit");
-                if (!ptrIsNull(compiled)) {
-                    strMapInsert(cellGet(gJitCudaKernels), sig, compiled);
-                    cellSet(gJitCudaCount, cellGet(gJitCudaCount) + 1);
-                    cellSet(gJitCompileCount, cellGet(gJitCompileCount) + 1)
-                } else ();
-                compiled
+                match cudaJitCompile(dev, src, "k_jit") {
+                    Some(compiled) -> {
+                        strMapInsert(cellGet(gJitCudaKernels), sig, compiled);
+                        cellSet(gJitCudaCount, cellGet(gJitCudaCount) + 1);
+                        cellSet(gJitCompileCount, cellGet(gJitCompileCount) + 1);
+                        Some(compiled)
+                    },
+                    None -> None,
+                }
             },
         };
-        if (ptrIsNull(kfn)) None
-        else {
-            let out = allocTensorOn(symOut.shape, symOut.device);
-            if (out.numel == 0) Some(out)
-            else {
-                cudaJitLaunchReset();
-                let i = cellNew(0);
-                while (cellGet(i) < vecLen(tr.inputs)) {
-                    match vecGet(tr.inputs, cellGet(i)) {
-                        Some(t) -> cudaJitLaunchPushIn(t.buf),
-                        None -> (),
+        match kfnOpt {
+            None -> None,
+            Some(kfn) -> {
+                let out = allocTensorOn(symOut.shape, symOut.device);
+                if (out.numel == 0) Some(out)
+                else {
+                    cudaJitLaunchReset();
+                    let i = cellNew(0);
+                    while (cellGet(i) < vecLen(tr.inputs)) {
+                        match vecGet(tr.inputs, cellGet(i)) {
+                            Some(t) -> cudaJitLaunchPushIn(t.buf),
+                            None -> (),
+                        };
+                        cellSet(i, cellGet(i) + 1)
                     };
-                    cellSet(i, cellGet(i) + 1)
-                };
-                let s = cellNew(0);
-                while (cellGet(s) < vecLen(tr.scalars)) {
-                    match vecGet(tr.scalars, cellGet(s)) {
-                        Some(v) -> cudaJitLaunchPushSc(v),
-                        None -> (),
+                    let s = cellNew(0);
+                    while (cellGet(s) < vecLen(tr.scalars)) {
+                        match vecGet(tr.scalars, cellGet(s)) {
+                            Some(v) -> cudaJitLaunchPushSc(v),
+                            None -> (),
+                        };
+                        cellSet(s, cellGet(s) + 1)
                     };
-                    cellSet(s, cellGet(s) + 1)
-                };
-                if (cudaJitLaunchRun(dev, kfn, out.buf, out.numel)) Some(out) else None
-            }
+                    if (cudaJitLaunchRun(dev, kfn, out.buf, out.numel)) Some(out) else None
+                }
+            },
         }
     } else if (isMetal(symOut.device)) {
         let sig = buildTraceSignature(tr, symOut.irId);
-        let pso = match strMapGet(cellGet(gJitMetalPipelines), sig) {
+        let psoOpt = match strMapGet(cellGet(gJitMetalPipelines), sig) {
             Some(cached) -> {
                 cellSet(gJitCacheHits, cellGet(gJitCacheHits) + 1);
-                cached
+                Some(cached)
             },
             None -> {
                 if (vecLen(gJitMetalOwned) >= gJitCacheMaxEntries) clearJitCaches() else ();
                 let src = emitMslKernel(tr, symOut.irId);
-                let compiled = metalCompileCustomKernel(src, "k_jit");
-                if (!ptrIsNull(compiled)) {
-                    strMapInsert(cellGet(gJitMetalPipelines), sig, compiled);
-                    vecPush(gJitMetalOwned, compiled);
-                    cellSet(gJitCompileCount, cellGet(gJitCompileCount) + 1)
-                } else ();
-                compiled
+                match metalCompileCustomKernel(src, "k_jit") {
+                    Some(compiled) -> {
+                        strMapInsert(cellGet(gJitMetalPipelines), sig, compiled);
+                        vecPush(gJitMetalOwned, compiled);
+                        cellSet(gJitCompileCount, cellGet(gJitCompileCount) + 1);
+                        Some(compiled)
+                    },
+                    None -> None,
+                }
             },
         };
-        if (ptrIsNull(pso)) None
-        else {
-            let out = allocTensorOn(symOut.shape, symOut.device);
-            if (out.numel == 0) Some(out)
-            else {
-                let inGpus = vecNew();
-                let i = cellNew(0);
-                while (cellGet(i) < vecLen(tr.inputs)) {
-                    match vecGet(tr.inputs, cellGet(i)) {
-                        Some(t) -> vecPush(inGpus, t.gpuBuf),
-                        None -> (),
+        match psoOpt {
+            None -> None,
+            Some(pso) -> {
+                let out = allocTensorOn(symOut.shape, symOut.device);
+                if (out.numel == 0) Some(out)
+                else {
+                    let inGpus = vecNew();
+                    let i = cellNew(0);
+                    while (cellGet(i) < vecLen(tr.inputs)) {
+                        match vecGet(tr.inputs, cellGet(i)) {
+                            Some(t) -> vecPush(inGpus, t.gpuBuf),
+                            None -> (),
+                        };
+                        cellSet(i, cellGet(i) + 1)
                     };
-                    cellSet(i, cellGet(i) + 1)
-                };
-                metalDispatchJit(pso, inGpus, out.gpuBuf, tr.scalars, out.numel);
-                Some(out)
-            }
+                    metalDispatchJit(pso, inGpus, out.gpuBuf, tr.scalars, out.numel);
+                    Some(out)
+                }
+            },
         }
     } else {
         // Short CPU elementwise chains run faster via dedicated tight eager loops than per-node interpretation.

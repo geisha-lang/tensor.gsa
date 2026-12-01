@@ -12,13 +12,13 @@
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
-use sys.ffi.dlSym
+use sys.ffi.dlSymDefault
 
 // ============================================================================
 // Direct Objective-C Runtime & Metal C ABI Bindings
 // ============================================================================
 
-extern "MTLCreateSystemDefaultDevice" def c_mtl_default_device(): Ptr
+extern "MTLCreateSystemDefaultDevice" def c_mtl_default_device(): Option Ptr
 extern "objc_getClass" def c_objc_class(name: String): Ptr
 extern "sel_registerName" def c_sel(name: String): Ptr
 extern "objc_autoreleasePoolPush" def c_pool_push(): Ptr
@@ -31,9 +31,12 @@ extern "objc_msgSend" def msg1_p(obj: Ptr, sel: Ptr, a: Ptr): Ptr
 extern "objc_msgSend" def msg1_v_p(obj: Ptr, sel: Ptr, a: Ptr): Void
 extern "objc_msgSend" def msg1_str(obj: Ptr, sel: Ptr, s: String): Ptr
 extern "objc_msgSend" def msg2_i64(obj: Ptr, sel: Ptr, a: Int64, b: Int64): Ptr
-extern "objc_msgSend" def msg2_pp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr): Ptr
-extern "objc_msgSend" def msg3_ppp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr, c: Ptr): Ptr
-extern "objc_msgSend" def msg3_v_pi64i64(obj: Ptr, sel: Ptr, a: Ptr, b: Int64, c: Int64): Void
+extern "objc_msgSend" def msg2_op(obj: Ptr, sel: Ptr, a: Option Ptr, b: Ptr): Ptr
+extern "objc_msgSend" def msg2_po(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr): Ptr
+extern "objc_msgSend" def msg2_po_opt(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr): Option Ptr
+extern "objc_msgSend" def msg3_poo(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr, c: Option Ptr): Ptr
+extern "objc_msgSend" def msg3_poo_opt(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr, c: Option Ptr): Option Ptr
+extern "objc_msgSend" def msg3_v_pi64i64(obj: Ptr, sel: Ptr, a: Option Ptr, b: Int64, c: Int64): Void
 extern "objc_msgSend" def msg3_v_spi64i64(obj: Ptr, sel: Ptr, a: ScopedPtr, b: Int64, c: Int64): Void
 extern "objc_msgSend" def msg4_v_pppp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr, c: Ptr, d: Ptr): Void
 extern "objc_msgSend" def msg4_desc(obj: Ptr, sel: Ptr, rows: Int64, cols: Int64, rowBytes: Int64, dtype: Int): Ptr
@@ -195,7 +198,7 @@ data MetalCtx {
     device: Ptr,
     queue: Ptr,
     library: Ptr,
-    objcReleaseFn: Ptr,
+    objcReleaseFn: Option Ptr,
     pipelines: StrMap Ptr,
     pendingCmd: Cell (Option Ptr),
     lastCommitted: Cell (Option Ptr),
@@ -216,34 +219,33 @@ def getMetalCtx(): Option MetalCtx =
     else {
         cellSet(gMetalProbed, true);
         let pool = c_pool_push();
-        let dev = c_mtl_default_device();
-        if (ptrIsNull(dev)) {
-            c_pool_pop(pool);
-            None
-        } else {
-            let queue = msg0(dev, c_sel("newCommandQueue"));
-            let srcNs = nsString(mslSource());
-            let lib = msg3_ppp(dev, c_sel("newLibraryWithSource:options:error:"), srcNs, ptrNull(), ptrNull());
-            let relFn = match dlSym(ptrNull(), "objc_release") {
-                Some(p) -> p,
-                None -> ptrNull(),
-            };
-            let ctx = MetalCtx {
-                device: dev,
-                queue: queue,
-                library: lib,
-                objcReleaseFn: relFn,
-                pipelines: strMapNew(),
-                pendingCmd: cellNew(None),
-                lastCommitted: cellNew(None),
-                keepAlive: vecNew(),
-                committedKeepAlive: vecNew(),
-                tempRelease: vecNew(),
-                committedTempRelease: vecNew(),
-            };
-            cellSet(gMetalCtx, Some(ctx));
-            c_pool_pop(pool);
-            Some(ctx)
+        match c_mtl_default_device() {
+            None -> {
+                c_pool_pop(pool);
+                None
+            },
+            Some(dev) -> {
+                let queue = msg0(dev, c_sel("newCommandQueue"));
+                let srcNs = nsString(mslSource());
+                let lib = msg3_poo(dev, c_sel("newLibraryWithSource:options:error:"), srcNs, None, None);
+                let relFn = dlSymDefault("objc_release");
+                let ctx = MetalCtx {
+                    device: dev,
+                    queue: queue,
+                    library: lib,
+                    objcReleaseFn: relFn,
+                    pipelines: strMapNew(),
+                    pendingCmd: cellNew(None),
+                    lastCommitted: cellNew(None),
+                    keepAlive: vecNew(),
+                    committedKeepAlive: vecNew(),
+                    tempRelease: vecNew(),
+                    committedTempRelease: vecNew(),
+                };
+                cellSet(gMetalCtx, Some(ctx));
+                c_pool_pop(pool);
+                Some(ctx)
+            },
         }
     }
 
@@ -254,46 +256,41 @@ pub def metalAvailable(): Bool = match getMetalCtx() {
 
 // Expose raw MTLDevice / MTLCommandQueue so sibling libraries (e.g. kernel.gsa)
 // can share one FIFO Metal command queue without CPU sync stalls.
-pub def metalRawDevice(): Ptr = match getMetalCtx() {
-    Some(ctx) -> ctx.device,
-    None -> ptrNull(),
+pub def metalRawDevice(): Option Ptr = match getMetalCtx() {
+    Some(ctx) -> Some(ctx.device),
+    None -> None,
 }
 
-pub def metalRawQueue(): Ptr = match getMetalCtx() {
-    Some(ctx) -> ctx.queue,
-    None -> ptrNull(),
+pub def metalRawQueue(): Option Ptr = match getMetalCtx() {
+    Some(ctx) -> Some(ctx.queue),
+    None -> None,
 }
 
-pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void =
-    if (ptrIsNull(dev) || ptrIsNull(queue)) ()
-    else {
-        metalSync();
-        let pool = c_pool_push();
-        let _ = msg0(dev, c_sel("retain"));
-        let _ = msg0(queue, c_sel("retain"));
-        let srcNs = nsString(mslSource());
-        let lib = msg3_ppp(dev, c_sel("newLibraryWithSource:options:error:"), srcNs, ptrNull(), ptrNull());
-        let relFn = match dlSym(ptrNull(), "objc_release") {
-            Some(p) -> p,
-            None -> ptrNull(),
-        };
-        let ctx = MetalCtx {
-            device: dev,
-            queue: queue,
-            library: lib,
-            objcReleaseFn: relFn,
-            pipelines: strMapNew(),
-            pendingCmd: cellNew(None),
-            lastCommitted: cellNew(None),
-            keepAlive: vecNew(),
-            committedKeepAlive: vecNew(),
-            tempRelease: vecNew(),
-            committedTempRelease: vecNew(),
-        };
-        cellSet(gMetalProbed, true);
-        cellSet(gMetalCtx, Some(ctx));
-        c_pool_pop(pool)
-    }
+pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void = {
+    metalSync();
+    let pool = c_pool_push();
+    let _ = msg0(dev, c_sel("retain"));
+    let _ = msg0(queue, c_sel("retain"));
+    let srcNs = nsString(mslSource());
+    let lib = msg3_poo(dev, c_sel("newLibraryWithSource:options:error:"), srcNs, None, None);
+    let relFn = dlSymDefault("objc_release");
+    let ctx = MetalCtx {
+        device: dev,
+        queue: queue,
+        library: lib,
+        objcReleaseFn: relFn,
+        pipelines: strMapNew(),
+        pendingCmd: cellNew(None),
+        lastCommitted: cellNew(None),
+        keepAlive: vecNew(),
+        committedKeepAlive: vecNew(),
+        tempRelease: vecNew(),
+        committedTempRelease: vecNew(),
+    };
+    cellSet(gMetalProbed, true);
+    cellSet(gMetalCtx, Some(ctx));
+    c_pool_pop(pool)
+}
 
 // Commit any pending Metal command buffer without blocking CPU (enables strict FIFO ordering
 // across libraries sharing the same MTLCommandQueue).
@@ -334,7 +331,7 @@ pub def metalFlush(): Void = match getMetalCtx() {
 }
 
 pub def metalReleasePipeline(pso: Ptr): Void =
-    if (ptrIsNull(pso)) () else msg0_v(pso, c_sel("release"))
+    msg0_v(pso, c_sel("release"))
 
 def getPipeline(ctx: MetalCtx, name: String): Ptr =
     match strMapGet(ctx.pipelines, name) {
@@ -342,7 +339,7 @@ def getPipeline(ctx: MetalCtx, name: String): Ptr =
         None -> {
             let pool = c_pool_push();
             let fnObj = msg1_p(ctx.library, c_sel("newFunctionWithName:"), nsString(name));
-            let pso = msg2_pp(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, ptrNull());
+            let pso = msg2_po(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
             msg0_v(fnObj, c_sel("release"));
             strMapInsert(ctx.pipelines, name, pso);
             c_pool_pop(pool);
@@ -397,20 +394,23 @@ pub def metalAllocShared(nbytes: Int64): (ForeignPtr, Option ForeignPtr) = match
         let sz = if (nbytes > intToI64(0)) nbytes else intToI64(64);
         let mtlBuf = msg2_i64(ctx.device, c_sel("newBufferWithLength:options:"), sz, intToI64(0));
         let contentsPtr = msg0(mtlBuf, c_sel("contents"));
-        let gpuOwner = foreignPtrNew(mtlBuf, ctx.objcReleaseFn, sz);
-        let cpuView = foreignPtrNew(contentsPtr, ptrNull(), intToI64(0));
+        let gpuOwner = match ctx.objcReleaseFn {
+            Some(rel) -> foreignPtrNew(mtlBuf, rel, sz),
+            None -> foreignPtrBorrowed(mtlBuf),
+        };
+        let cpuView = foreignPtrBorrowed(contentsPtr);
         (cpuView, Some(gpuOwner))
     },
 }
 
 extern noalloc "gc_foreign_ptr_get" def c_fp_raw(fp: ForeignPtr): Ptr
 
-def unwrapGpuBuf(ctx: MetalCtx, gpuOpt: Option ForeignPtr): Ptr = match gpuOpt {
+def unwrapGpuBuf(ctx: MetalCtx, gpuOpt: Option ForeignPtr): Option Ptr = match gpuOpt {
     Some(fp) -> {
         vecPush(ctx.keepAlive, fp);
-        c_fp_raw(fp)
+        Some(c_fp_raw(fp))
     },
-    None -> ptrNull(),
+    None -> None,
 }
 
 // ============================================================================
@@ -449,9 +449,9 @@ pub def metalSgemm(
         let matCls = c_objc_class("MPSMatrix");
         let selAlloc = c_sel("alloc");
         let selInitMat = c_sel("initWithBuffer:descriptor:");
-        let mA = msg2_pp(msg0(matCls, selAlloc), selInitMat, bufA, dA);
-        let mB = msg2_pp(msg0(matCls, selAlloc), selInitMat, bufB, dB);
-        let mC = msg2_pp(msg0(matCls, selAlloc), selInitMat, bufC, dC);
+        let mA = msg2_op(msg0(matCls, selAlloc), selInitMat, bufA, dA);
+        let mB = msg2_op(msg0(matCls, selAlloc), selInitMat, bufB, dB);
+        let mC = msg2_op(msg0(matCls, selAlloc), selInitMat, bufC, dC);
 
         let mmCls = c_objc_class("MPSMatrixMultiplication");
         let mm = msg8_mps_mm(
@@ -503,9 +503,9 @@ pub def metalBgemm(
         let matCls = c_objc_class("MPSMatrix");
         let selAlloc = c_sel("alloc");
         let selInitMat = c_sel("initWithBuffer:descriptor:");
-        let mA = msg2_pp(msg0(matCls, selAlloc), selInitMat, bufA, dA);
-        let mB = msg2_pp(msg0(matCls, selAlloc), selInitMat, bufB, dB);
-        let mC = msg2_pp(msg0(matCls, selAlloc), selInitMat, bufC, dC);
+        let mA = msg2_op(msg0(matCls, selAlloc), selInitMat, bufA, dA);
+        let mB = msg2_op(msg0(matCls, selAlloc), selInitMat, bufB, dB);
+        let mC = msg2_op(msg0(matCls, selAlloc), selInitMat, bufC, dC);
 
         let mmCls = c_objc_class("MPSMatrixMultiplication");
         let mm = msg8_mps_mm(
@@ -636,22 +636,24 @@ pub def metalUnary3(kname: String, aGpu: Option ForeignPtr, bGpu: Option Foreign
         },
     }
 
-pub def metalCompileCustomKernel(src: String, fnName: String): Ptr = match getMetalCtx() {
-    None -> ptrNull(),
+pub def metalCompileCustomKernel(src: String, fnName: String): Option Ptr = match getMetalCtx() {
+    None -> None,
     Some(ctx) -> {
         let pool = c_pool_push();
         let srcNs = nsString(src);
-        let lib = msg3_ppp(ctx.device, c_sel("newLibraryWithSource:options:error:"), srcNs, ptrNull(), ptrNull());
-        if (ptrIsNull(lib)) {
-            c_pool_pop(pool);
-            ptrNull()
-        } else {
-            let fnObj = msg1_p(lib, c_sel("newFunctionWithName:"), nsString(fnName));
-            let pso = msg2_pp(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, ptrNull());
-            msg0_v(fnObj, c_sel("release"));
-            msg0_v(lib, c_sel("release"));
-            c_pool_pop(pool);
-            pso
+        match msg3_poo_opt(ctx.device, c_sel("newLibraryWithSource:options:error:"), srcNs, None, None) {
+            None -> {
+                c_pool_pop(pool);
+                None
+            },
+            Some(lib) -> {
+                let fnObj = msg1_p(lib, c_sel("newFunctionWithName:"), nsString(fnName));
+                let pso = msg2_po_opt(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
+                msg0_v(fnObj, c_sel("release"));
+                msg0_v(lib, c_sel("release"));
+                c_pool_pop(pool);
+                pso
+            },
         }
     },
 }
