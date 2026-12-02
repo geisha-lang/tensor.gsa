@@ -14,7 +14,8 @@ use tensor.backend.{Device, Cpu}
 use tensor.tensor.{Tensor, allocTensorOn, toDevice, tensorDevice}
 
 extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
-extern "fclose" def c_fclose(fp: Ptr): Int
+extern "fclose" def c_raw_fclose(fp: Ptr): Int32
+def c_fclose(fp: Ptr): Int = i32ToInt(c_raw_fclose(fp))
 extern "fwrite" def c_fwrite_buf(buf: ScopedPtr, sz: Int64, n: Int64, fp: Ptr): Int64
 extern "fwrite" def c_fwrite_str(buf: String, sz: Int64, n: Int64, fp: Ptr): Int64
 extern noalloc "memcpy" def c_memcpy_to_scoped(dst: ScopedPtr, src: Ptr, n: Int64): Ptr

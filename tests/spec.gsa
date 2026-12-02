@@ -40,7 +40,8 @@ use tensor.safetensors.{
 }
 
 extern "fopen" def t_fopen(path: String, mode: String): Option Ptr
-extern "fclose" def t_fclose(fp: Ptr): Int
+extern "fclose" def t_raw_fclose(fp: Ptr): Int32
+def t_fclose(fp: Ptr): Int = i32ToInt(t_raw_fclose(fp))
 extern "fwrite" def t_fwrite_buf(buf: ScopedPtr, sz: Int64, n: Int64, fp: Ptr): Int64
 extern "fwrite" def t_fwrite_str(buf: String, sz: Int64, n: Int64, fp: Ptr): Int64
 

@@ -27,16 +27,33 @@ pub verified def devId(d: Device): Int
 }
 
 // Direct CBLAS standard ABI (`CblasRowMajor = 101`, `CblasNoTrans = 111`, `CblasTrans = 112`)
-extern noalloc "cblas_sgemm" def c_cblas_sgemm(
+extern noalloc "cblas_sgemm" def c_raw_cblas_sgemm(
+    order: Int32, transA: Int32, transB: Int32,
+    m: Int32, n: Int32, k: Int32,
+    alpha: Float32, a: ScopedPtr, lda: Int32,
+    b: ScopedPtr, ldb: Int32,
+    beta: Float32, c: ScopedPtr, ldc: Int32
+): Void
+
+extern "dlopen" def c_raw_dlopen(path: String, flags: Int32): Option Ptr
+extern "dlclose" def c_raw_dlclose(h: Ptr): Int32
+
+def c_cblas_sgemm(
     order: Int, transA: Int, transB: Int,
     m: Int, n: Int, k: Int,
     alpha: Float32, a: ScopedPtr, lda: Int,
     b: ScopedPtr, ldb: Int,
     beta: Float32, c: ScopedPtr, ldc: Int
-): Void
+): Void = c_raw_cblas_sgemm(
+    intToI32(order), intToI32(transA), intToI32(transB),
+    intToI32(m), intToI32(n), intToI32(k),
+    alpha, a, intToI32(lda),
+    b, intToI32(ldb),
+    beta, c, intToI32(ldc)
+)
 
-extern "dlopen" def c_dlopen(path: String, flags: Int): Option Ptr
-extern "dlclose" def c_dlclose(h: Ptr): Int
+def c_dlopen(path: String, flags: Int): Option Ptr = c_raw_dlopen(path, intToI32(flags))
+def c_dlclose(h: Ptr): Int = i32ToInt(c_raw_dlclose(h))
 
 pub def sgemmCpu(
     transA: Bool, transB: Bool,
