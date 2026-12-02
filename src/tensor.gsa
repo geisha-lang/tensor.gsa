@@ -5,11 +5,15 @@ use std.option.{Option, Some, None}
 use std.list.{listLen, listNth, listRev}
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet, vecSet}
 use tensor.backend.{Device, Cpu, Cuda, Metal, devKind, devId, cudaAvailable, autoDevice}
-use tensor.cpu.{cpuFill, cpuCopy, cpuRandn, cpuAxpy, cpuBinopSame, cpuAdamwStep}
+use tensor.cpu.{
+    cpuFill, cpuCopy, cpuRandn, cpuAxpy, cpuBinopSame, cpuAdamwStep,
+    cpuF32ToBf16, cpuBf16ToF32, cpuQuantizeFp8E4M3, cpuDequantizeFp8E4M3
+}
 use tensor.metal.{metalAllocShared, metalSync, metalScaleOrAxpy, metalBinopSame}
 use tensor.cuda.{
-    cudaAllocBuf, cudaZero, cudaSync, cudaH2d, cudaD2h, cudaD2d,
-    cudaFill, cudaCopy, cudaRandn, cudaAxpy, cudaBinopSame, cudaAdamwStep
+    cudaAllocBuf, cudaAllocBf16, cudaAllocFp8, cudaZero, cudaSync, cudaH2d, cudaD2h, cudaD2d,
+    cudaFill, cudaCopy, cudaRandn, cudaAxpy, cudaBinopSame, cudaAdamwStep,
+    cudaF32ToBf16, cudaBf16ToF32, cudaQuantizeFp8E4M3, cudaBf16ToFp8E4M3, cudaDequantizeFp8E4M3
 }
 
 // ============================================================================
@@ -106,6 +110,23 @@ pub def jitStampInput(tr: JitTrace, t: Tensor): Tensor = {
 
 pub data IntTensor {
     buf: ForeignPtr,
+    shape: List Int,
+    numel: Int,
+    device: Device,
+}
+
+/// Read-only BF16 (`uint16`) weight storage (`2` bytes/element) for native BF16 Tensor Core GEMM.
+pub data Bf16Weight {
+    buf: ForeignPtr,
+    shape: List Int,
+    numel: Int,
+    device: Device,
+}
+
+/// Read-only FP8 (`E4M3`, `1` byte/element) weight storage + per-tensor float32 dequantization scale.
+pub data Fp8Weight {
+    buf: ForeignPtr,
+    scaleBuf: ForeignPtr,
     shape: List Int,
     numel: Int,
     device: Device,
@@ -626,6 +647,10 @@ verified def safeSetBool(arr: MutArray Bool, idx: Int, v: Bool): Void =
     if (idx >= 0 && idx < arrayLen(arr)) arraySet(arr, idx, v) else ()
 
 pub def runBackwardWithSeed(tp: Tape, loss: Tensor, seedGrad: Tensor): Vec (Option Tensor) = {
+    if (!shapeEq(seedGrad.shape, loss.shape) || seedGrad.device != loss.device) {
+        printLn("[tensor] FATAL: runBackwardWithSeed seedGrad shape or device does not match loss");
+        sys.proc.exit(1)
+    } else ();
     let n = vecLen(tp.nodes);
     let grads = vecNew();
     let owned = arrayNew(if (n > 0) n else 1, false);
@@ -678,3 +703,151 @@ pub def runBackwardWithSeed(tp: Tape, loss: Tensor, seedGrad: Tensor): Vec (Opti
 
 pub def runBackward(tp: Tape, loss: Tensor): Vec (Option Tensor) =
     runBackwardWithSeed(tp, loss, onesLike(loss))
+
+// ============================================================================
+// Low-Precision Weight Storage (`Bf16Weight` & `Fp8Weight`)
+// ============================================================================
+
+/// Convert an FP32 `Tensor` to a read-only `Bf16Weight` on the same device (2 bytes/element).
+pub def toBf16Weight(w: Tensor): Bf16Weight = match w.device {
+    Cuda(id) -> {
+        let dst = cudaAllocBf16(id, w.numel);
+        cudaF32ToBf16(id, w.buf, dst, w.numel);
+        Bf16Weight { buf: dst, shape: w.shape, numel: w.numel, device: w.device }
+    },
+    _ -> {
+        syncDevice(w.device);
+        let nb = intToI64(w.numel) * intToI64(2);
+        let dst = allocBuf(Cpu, nb);
+        cpuF32ToBf16(w.buf, dst, w.numel);
+        Bf16Weight { buf: dst, shape: w.shape, numel: w.numel, device: w.device }
+    },
+}
+
+def checkedNonNegShapeProd(opName: String, shape: List Int): Int64 = {
+    // Pass 1: validate every dimension is non-negative and detect zero before multiplying.
+    let cur = cellNew(shape);
+    let hasZero = cellNew(false);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(d, r) -> {
+                if (d < 0) {
+                    printLn("[tensor] FATAL: " + opName + " negative dimension in shape");
+                    sys.proc.exit(1)
+                } else if (d == 0) {
+                    cellSet(hasZero, true)
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    if (cellGet(hasZero)) intToI64(0)
+    else {
+        let cur2 = cellNew(shape);
+        let acc = cellNew(intToI64(1));
+        while (match cellGet(cur2) { Nil -> false, _ -> true }) {
+            match cellGet(cur2) {
+                Cons(d, r) -> {
+                    let d64 = intToI64(d);
+                    let curAcc = cellGet(acc);
+                    if (curAcc > intToI64(4611686018427387903) / d64) {
+                        printLn("[tensor] FATAL: " + opName + " shape element count overflow");
+                        sys.proc.exit(1)
+                    } else {
+                        cellSet(acc, curAcc * d64)
+                    };
+                    cellSet(cur2, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(acc)
+    }
+}
+
+/// Create a `Bf16Weight` directly from host raw `uint16` BF16 bytes (zero FP32 expansion on H2D).
+/// Requires `rawBytesLen >= shapeProd(shape) * 2` to prevent out-of-bounds copies from truncated buffers.
+pub def bf16WeightFromRawBytes(rawHost: ForeignPtr, rawBytesLen: Int64, shape: List Int, dev: Device): Bf16Weight = {
+    let n64 = checkedNonNegShapeProd("bf16WeightFromRawBytes", shape);
+    let nb = n64 * intToI64(2);
+    if (rawBytesLen < nb) {
+        printLn("[tensor] FATAL: bf16WeightFromRawBytes source buffer shorter than shape requires");
+        sys.proc.exit(1)
+    } else ();
+    let n = i64ToInt(n64);
+    match dev {
+        Cuda(id) -> {
+            let dst = cudaAllocBf16(id, n);
+            if (n > 0) cudaH2d(id, dst, rawHost, nb) else ();
+            Bf16Weight { buf: dst, shape: shape, numel: n, device: dev }
+        },
+        _ -> {
+            let dst = allocBuf(Cpu, nb);
+            if (n > 0) {
+                withForeignPtr(dst, (pd) ->
+                    withForeignPtr(rawHost, (ps) -> scopedPtrCopyBytes(pd, 0, ps, 0, nb))
+                )
+            } else ();
+            Bf16Weight { buf: dst, shape: shape, numel: n, device: dev }
+        },
+    }
+}
+
+/// Dequantize a `Bf16Weight` back to an FP32 `Tensor` on the same device.
+pub def bf16WeightToTensor(w: Bf16Weight): Tensor = {
+    let out = allocTensorOn(w.shape, w.device);
+    match w.device {
+        Cuda(id) -> cudaBf16ToF32(id, w.buf, out.buf, w.numel),
+        _ -> cpuBf16ToF32(w.buf, out.buf, w.numel),
+    };
+    out
+}
+
+/// Quantize an FP32 `Tensor` to a read-only `Fp8Weight` (E4M3 + per-tensor scale) on the same device.
+pub def toFp8Weight(w: Tensor): Fp8Weight = match w.device {
+    Cuda(id) -> {
+        let dst = cudaAllocFp8(id, w.numel);
+        let sc = cudaAllocBuf(id, intToI64(4));
+        cudaQuantizeFp8E4M3(id, w.buf, dst, sc, w.numel);
+        Fp8Weight { buf: dst, scaleBuf: sc, shape: w.shape, numel: w.numel, device: w.device }
+    },
+    _ -> {
+        syncDevice(w.device);
+        let dst = allocBuf(Cpu, intToI64(w.numel));
+        let sc = allocBuf(Cpu, intToI64(4));
+        cpuQuantizeFp8E4M3(w.buf, dst, sc, w.numel);
+        Fp8Weight { buf: dst, scaleBuf: sc, shape: w.shape, numel: w.numel, device: w.device }
+    },
+}
+
+/// Quantize a `Bf16Weight` directly to `Fp8Weight` on device (no FP32 weight expansion on CUDA).
+pub def bf16ToFp8Weight(w: Bf16Weight): Fp8Weight = match w.device {
+    Cuda(id) -> {
+        let dst = cudaAllocFp8(id, w.numel);
+        let sc = cudaAllocBuf(id, intToI64(4));
+        cudaBf16ToFp8E4M3(id, w.buf, dst, sc, w.numel);
+        Fp8Weight { buf: dst, scaleBuf: sc, shape: w.shape, numel: w.numel, device: w.device }
+    },
+    _ -> toFp8Weight(bf16WeightToTensor(w)),
+}
+
+/// Dequantize an `Fp8Weight` back to an FP32 `Tensor` on the same device.
+pub def fp8WeightToTensor(w: Fp8Weight): Tensor = {
+    let out = allocTensorOn(w.shape, w.device);
+    match w.device {
+        Cuda(id) -> cudaDequantizeFp8E4M3(id, w.buf, w.scaleBuf, out.buf, w.numel),
+        _ -> cpuDequantizeFp8E4M3(w.buf, w.scaleBuf, out.buf, w.numel),
+    };
+    out
+}
+
+/// Read the scalar per-tensor dequantization scale of an `Fp8Weight` to host.
+pub def fp8WeightScale(w: Fp8Weight): Float = match w.device {
+    Cuda(id) -> {
+        let host = allocBuf(Cpu, intToI64(4));
+        cudaD2h(id, host, w.scaleBuf, intToI64(4));
+        withForeignPtr(host, (p) -> f32ToFloat(scopedPtrReadF32Le(p, 0)))
+    },
+    _ -> withForeignPtr(w.scaleBuf, (p) -> f32ToFloat(scopedPtrReadF32Le(p, 0))),
+}

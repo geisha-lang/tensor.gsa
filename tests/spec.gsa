@@ -15,15 +15,18 @@ use sys.proc.exit
 
 use tensor.backend.{Cpu, Metal, Cuda, devKind, devId}
 use tensor.metal.metalAvailable
-use tensor.cuda.cudaDeviceCount
+use tensor.cuda.{cudaDeviceCount, cudaComputeCap, cudaBf16NativeSupported, cudaFp8Supported, cudaFp8LastUsedNative}
 use tensor.tensor.{
-    Tensor, fromList, fromI32List, fromI32ListOn, randnOn, zeros, ones, toDevice, getAt, item,
+    Tensor, Bf16Weight, Fp8Weight, toBf16Weight, bf16WeightFromRawBytes, bf16WeightToTensor,
+    toFp8Weight, bf16ToFp8Weight, fp8WeightToTensor, fp8WeightScale,
+    fromList, fromI32List, fromI32ListOn, randnOn, zeros, zerosOn, ones, toDevice, getAt, item,
     shapeProd, shapeEq, normalizeAxis, tryBroadcastShape, broadcastStrides, axpyInPlace
 }
 use tensor.ops.{
     add, sub, mul, divT, scale, addScalar, silu, gelu, sigmoid, exp, log, square, clamp, softplus, reshape,
     rmsNorm, layerNorm, l2NormLast, softmax, logSumExpLast, rope, transpose2d,
     crossEntropy, crossEntropyIgnore, fusedLinearCrossEntropyChunked, mseLoss, matmul, matmulNT,
+    matmulNTBf16, matmulNTFp8,
     sliceAxis, chunkAxis, catAxis, padAxis, sumAll, sumAxis, maxAxis, meanAxis, meanAll, l2NormFloat,
     safeDivRows, checkPositiveDim
 }
@@ -612,6 +615,145 @@ def testContractRegressions(): Result Void String = {
     Ok(())
 }
 
+def testLowPrecisionWeights(): Result Void String = {
+    // 1. CPU: BF16 & FP8 weight conversion, raw BF16 upload, 2D/3D matmulNT parity, and backward wrt x
+    let xCpu = randnOn([2, 8, 32], intToI64(1101), 0.5, Cpu);
+    let wCpu = randnOn([48, 32], intToI64(1102), 0.4, Cpu);
+    let refCpu = matmulNT(xCpu, wCpu);
+    let refNorm = l2NormFloat(refCpu);
+
+    let wBf16 = toBf16Weight(wCpu);
+    let wBf16Raw = bf16WeightFromRawBytes(wBf16.buf, intToI64(wCpu.numel) * intToI64(2), wCpu.shape, Cpu);
+    let yBf16 = matmulNTBf16(xCpu, wBf16);
+    let yBf16Raw = matmulNTBf16(xCpu, wBf16Raw);
+    let _ = assertTrue("cpu_bf16_shape", shapeEq(yBf16.shape, [2, 8, 48]))?;
+    let _ = assertTrue("cpu_bf16_rel_err", l2NormFloat(yBf16 - refCpu) / refNorm < 2.0e-2)?;
+    let _ = assertTrue("cpu_bf16_raw_exact", l2NormFloat(yBf16 - yBf16Raw) < 1.0e-6)?;
+
+    // FP8 E4M3 ties-to-even (RNE) midpoint (normal + min subnormal around 1/1024), Inf isolation, tiny tensor scaling, and zero-dim boundary checks
+    let tTie = fromList([6], [448.0, 1.0625, 1.1875, 1.0 / 1024.0, 3.0 / 2048.0, -3.0 / 2048.0]);
+    let dTie = fp8WeightToTensor(toFp8Weight(tTie));
+    let _ = assertTrue("cpu_fp8_rne_ties_to_even",
+        absF(getAt(dTie, 1) - 1.0) < 1.0e-6 &&
+        absF(getAt(dTie, 2) - 1.25) < 1.0e-6 &&
+        absF(getAt(dTie, 3)) < 1.0e-7 &&
+        absF(getAt(dTie, 4) - 1.0 / 512.0) < 1.0e-7 &&
+        absF(getAt(dTie, 5) + 1.0 / 512.0) < 1.0e-7)?;
+
+    let tInf = fromList([3], [1.0 / 0.0, 2.0, -4.0]);
+    let wInf = toFp8Weight(tInf);
+    let dInf = fp8WeightToTensor(wInf);
+    let _ = assertTrue("cpu_fp8_inf_does_not_poison_finite", absF(fp8WeightScale(wInf) - 4.0 / 448.0) < 1.0e-5 && absF(getAt(dInf, 1) - 2.0) < 0.2 && absF(getAt(dInf, 2) + 4.0) < 0.2)?;
+
+    let tTiny = fromList([2], [1.0e-34, -2.0e-34]);
+    let dTiny = fp8WeightToTensor(toFp8Weight(tTiny));
+    let _ = assertTrue("cpu_fp8_tiny_nonzero_preserved", absF(getAt(dTiny, 1) + 2.0e-34) < 5.0e-35)?;
+
+    let wZeroBig = bf16WeightFromRawBytes(wBf16.buf, intToI64(0), [1000000000, 1000000000, 5, 0], Cpu);
+    let _ = assertTrue("cpu_bf16_zero_large_dims_ok", wZeroBig.numel == 0)?;
+
+    let wZeroOut = toBf16Weight(zeros([0, 4]));
+    let wZeroOutFp8 = toFp8Weight(zeros([0, 4]));
+    let _ = assertTrue("cpu_fp8_empty_scale_one", absF(fp8WeightScale(wZeroOutFp8) - 1.0) < 1.0e-6)?;
+    let xSmall = fromList([2, 4], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    let (_, gxZeroOut) = valueAndGrad(xSmall, (t) -> sumAll(matmulNTBf16(t, wZeroOut)));
+    let _ = assertTrue("cpu_bf16_zero_out_bwd_zero", l2NormFloat(gxZeroOut) < 1.0e-6)?;
+
+    let wFp8 = toFp8Weight(wCpu);
+    let wFp8FromBf16 = bf16ToFp8Weight(wBf16);
+    let yFp8 = matmulNTFp8(xCpu, wFp8);
+    let yFp8FromBf16 = matmulNTFp8(xCpu, wFp8FromBf16);
+    let _ = assertTrue("cpu_fp8_scale_pos", fp8WeightScale(wFp8) > 0.0)?;
+    let _ = assertTrue("cpu_fp8_rel_err", l2NormFloat(yFp8 - refCpu) / refNorm < 8.0e-2)?;
+    let _ = assertTrue("cpu_fp8_from_bf16_rel_err", l2NormFloat(yFp8FromBf16 - refCpu) / refNorm < 8.0e-2)?;
+
+    // Backward wrt x through frozen BF16 & FP8 weights
+    let (_, gxRef) = valueAndGrad(xCpu, (t) -> meanAll(square(matmulNT(t, wCpu))));
+    let (_, gxBf16) = valueAndGrad(xCpu, (t) -> meanAll(square(matmulNTBf16(t, wBf16))));
+    let (_, gxFp8) = valueAndGrad(xCpu, (t) -> meanAll(square(matmulNTFp8(t, wFp8))));
+    let gxRefNorm = l2NormFloat(gxRef);
+    let _ = assertTrue("cpu_bf16_bwd_x", l2NormFloat(gxBf16 - gxRef) / gxRefNorm < 2.0e-2)?;
+    let _ = assertTrue("cpu_fp8_bwd_x", l2NormFloat(gxFp8 - gxRef) / gxRefNorm < 1.0e-1)?;
+
+    // 2. Metal fallback parity (when available)
+    if (metalAvailable()) {
+        let xM = toDevice(xCpu, Metal(0));
+        let wM = toDevice(wCpu, Metal(0));
+        let yMBf16 = toDevice(matmulNTBf16(xM, toBf16Weight(wM)), Cpu);
+        let yMFp8 = toDevice(matmulNTFp8(xM, toFp8Weight(wM)), Cpu);
+        let _ = assertTrue("metal_bf16_rel_err", l2NormFloat(yMBf16 - refCpu) / refNorm < 2.0e-2)?;
+        let _ = assertTrue("metal_fp8_rel_err", l2NormFloat(yMFp8 - refCpu) / refNorm < 8.0e-2)?;
+        ()
+    } else ();
+
+    // 3. CUDA native BF16 & FP8 Tensor Core GEMM + unaligned fallback + raw BF16 H2D + backward wrt x
+    if (cudaDeviceCount() > 0) {
+        let _ = assertTrue("cuda_compute_cap_pos", cudaComputeCap(0) > 0)?;
+        let _ = cudaBf16NativeSupported(0);
+        let _ = cudaFp8Supported(0);
+
+        // Aligned Tensor Core shape: [64, 128] @ [96, 128]^T
+        let xAlCpu = randnOn([64, 128], intToI64(1201), 0.5, Cpu);
+        let wAlCpu = randnOn([96, 128], intToI64(1202), 0.4, Cpu);
+        let refAl = matmulNT(xAlCpu, wAlCpu);
+        let refAlNorm = l2NormFloat(refAl);
+
+        let xAlCu = toDevice(xAlCpu, Cuda(0));
+        let wAlCu = toDevice(wAlCpu, Cuda(0));
+        let wAlBf16 = toBf16Weight(wAlCu);
+        let wAlBf16Raw = bf16WeightFromRawBytes(toBf16Weight(wAlCpu).buf, intToI64(wAlCpu.numel) * intToI64(2), wAlCpu.shape, Cuda(0));
+        let yAlBf16 = toDevice(matmulNTBf16(xAlCu, wAlBf16), Cpu);
+        let yAlBf16Raw = toDevice(matmulNTBf16(xAlCu, wAlBf16Raw), Cpu);
+        let _ = assertTrue("cuda_bf16_aligned_rel_err", l2NormFloat(yAlBf16 - refAl) / refAlNorm < 2.0e-2)?;
+        let _ = assertTrue("cuda_bf16_raw_h2d_parity", l2NormFloat(yAlBf16 - yAlBf16Raw) / refAlNorm < 1.0e-5)?;
+
+        let wAlFp8 = toFp8Weight(wAlCu);
+        let wAlFp8FromBf16 = bf16ToFp8Weight(wAlBf16);
+        let yAlFp8 = toDevice(matmulNTFp8(xAlCu, wAlFp8), Cpu);
+        let usedNativeAligned = cudaFp8LastUsedNative(0);
+        let yAlFp8FromBf16 = toDevice(matmulNTFp8(xAlCu, wAlFp8FromBf16), Cpu);
+        let _ = assertTrue("cuda_fp8_scale_pos", fp8WeightScale(wAlFp8) > 0.0)?;
+        let _ = assertTrue("cuda_fp8_native_path_matches_cap", usedNativeAligned == cudaFp8Supported(0))?;
+        let _ = assertTrue("cuda_fp8_aligned_rel_err", l2NormFloat(yAlFp8 - refAl) / refAlNorm < 1.0e-1)?;
+        let _ = assertTrue("cuda_fp8_from_bf16_rel_err", l2NormFloat(yAlFp8FromBf16 - refAl) / refAlNorm < 1.0e-1)?;
+
+        // Dequant round-trip check on CUDA
+        let wDeqBf16 = toDevice(bf16WeightToTensor(wAlBf16), Cpu);
+        let wDeqFp8 = toDevice(fp8WeightToTensor(wAlFp8), Cpu);
+        let wAlNorm = l2NormFloat(wAlCpu);
+        let _ = assertTrue("cuda_bf16_roundtrip", l2NormFloat(wDeqBf16 - wAlCpu) / wAlNorm < 1.0e-2)?;
+        let _ = assertTrue("cuda_fp8_roundtrip", l2NormFloat(wDeqFp8 - wAlCpu) / wAlNorm < 8.0e-2)?;
+
+        // Unaligned fallback shape: [7, 13] @ [5, 13]^T
+        let xUnCpu = randnOn([7, 13], intToI64(1203), 0.5, Cpu);
+        let wUnCpu = randnOn([5, 13], intToI64(1204), 0.4, Cpu);
+        let refUn = matmulNT(xUnCpu, wUnCpu);
+        let refUnNorm = l2NormFloat(refUn);
+        let xUnCu = toDevice(xUnCpu, Cuda(0));
+        let wUnCu = toDevice(wUnCpu, Cuda(0));
+        let yUnBf16 = toDevice(matmulNTBf16(xUnCu, toBf16Weight(wUnCu)), Cpu);
+        let yUnFp8 = toDevice(matmulNTFp8(xUnCu, toFp8Weight(wUnCu)), Cpu);
+        let _ = assertTrue("cuda_fp8_unaligned_uses_fallback", !cudaFp8LastUsedNative(0))?;
+        let _ = matmulNTFp8(xAlCu, wAlFp8);
+        let _ = matmulNTFp8(zerosOn([0, 128], Cuda(0)), wAlFp8);
+        let _ = assertTrue("cuda_fp8_zero_dim_clears_native_flag", !cudaFp8LastUsedNative(0))?;
+        let _ = assertTrue("cuda_bf16_unaligned_rel_err", l2NormFloat(yUnBf16 - refUn) / refUnNorm < 2.0e-2)?;
+        let _ = assertTrue("cuda_fp8_unaligned_rel_err", l2NormFloat(yUnFp8 - refUn) / refUnNorm < 1.0e-1)?;
+
+        // Backward wrt x through frozen BF16 & FP8 weights on CUDA
+        let (_, gxAlRef) = valueAndGrad(xAlCpu, (t) -> meanAll(square(matmulNT(t, wAlCpu))));
+        let (_, gxAlCu) = valueAndGrad(xAlCu, (t) -> meanAll(square(matmulNTBf16(t, wAlBf16))));
+        let (_, gxAlFp8Cu) = valueAndGrad(xAlCu, (t) -> meanAll(square(matmulNTFp8(t, wAlFp8))));
+        let _ = assertTrue("cuda_bf16_bwd_x", l2NormFloat(toDevice(gxAlCu, Cpu) - gxAlRef) / l2NormFloat(gxAlRef) < 2.0e-2)?;
+        let _ = assertTrue("cuda_fp8_bwd_x", l2NormFloat(toDevice(gxAlFp8Cu, Cpu) - gxAlRef) / l2NormFloat(gxAlRef) < 1.0e-1)?;
+        // Empty FP8 weight scale initialized to 1.0 on CUDA
+        let wEmptyFp8Cu = toFp8Weight(zerosOn([0, 4], Cuda(0)));
+        let _ = assertTrue("cuda_fp8_empty_scale_one", absF(fp8WeightScale(wEmptyFp8Cu) - 1.0) < 1.0e-6)?;
+        ()
+    } else ();
+    Ok(())
+}
+
 def runAll(): Result Void String = {
     let _ = testBroadcasting()?;
     let _ = testUniversalOps()?;
@@ -624,6 +766,7 @@ def runAll(): Result Void String = {
     let _ = testJitAndCheckpoint()?;
     let _ = testAstraRegressions()?;
     let _ = testContractRegressions()?;
+    let _ = testLowPrecisionWeights()?;
     Ok(())
 }
 

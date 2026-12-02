@@ -1216,3 +1216,154 @@ pub def cpuAdamwStep(
             )
         )
     )
+
+// ============================================================================
+// Pure-Geisha BF16 & FP8 (E4M3) Conversion Kernels (CPU / Metal Fallback)
+// ============================================================================
+
+def e4m3ByteToF32(b: Int): Float32 = {
+    let sign = (b & 128) << 24;
+    let exp = (b >> 3) & 15;
+    let mant = b & 7;
+    if (exp == 15 && mant == 7) {
+        withAlloca(4, (p) -> {
+            scopedPtrWriteI32Le(p, 0, sign | 2143289344);
+            scopedPtrReadF32Le(p, 0)
+        })
+    } else if (exp == 0) {
+        if (mant == 0) {
+            withAlloca(4, (p) -> {
+                scopedPtrWriteI32Le(p, 0, sign);
+                scopedPtrReadF32Le(p, 0)
+            })
+        } else {
+            let mag = intToFloat(mant) / 512.0;
+            floatToF32(if (sign != 0) -mag else mag)
+        }
+    } else {
+        let bits = sign | ((exp + 120) << 23) | (mant << 20);
+        withAlloca(4, (p) -> {
+            scopedPtrWriteI32Le(p, 0, bits);
+            scopedPtrReadF32Le(p, 0)
+        })
+    }
+}
+
+def f32ToE4m3Byte(v: Float32): Int = {
+    let u = withAlloca(4, (p) -> {
+        scopedPtrWriteF32Le(p, 0, v);
+        scopedPtrReadI32Le(p, 0) & 4294967295
+    });
+    let sign = (u >> 24) & 128;
+    let absU = u & 2147483647;
+    if (absU > 2139095040) sign | 127
+    else if (absU >= 1138753536) sign | 126
+    else if (absU == 0) sign
+    else {
+        let exp = (absU >> 23) - 127;
+        let mant = (absU & 8388607) | 8388608;
+        if (exp < -10) sign
+        else if (exp < -6) {
+            let shift = 14 - exp;
+            let half = 1 << (shift - 1);
+            let q0 = if (shift >= 24) 0 else (mant >> shift);
+            let rem = if (shift >= 24) mant else (mant & ((1 << shift) - 1));
+            let q = if (rem > half || (rem == half && ((q0 & 1) != 0))) q0 + 1 else q0;
+            if (q >= 8) sign | 8 else sign | q
+        } else {
+            let e0 = exp + 7;
+            let m0 = (absU >> 20) & 7;
+            let rem = absU & 1048575;
+            let bump = rem > 524288 || (rem == 524288 && ((m0 & 1) != 0));
+            let m1 = if (bump) m0 + 1 else m0;
+            let e = if (m1 >= 8) e0 + 1 else e0;
+            let m = if (m1 >= 8) 0 else m1;
+            if (e > 15 || (e == 15 && m >= 7)) sign | 126
+            else sign | (e << 3) | m
+        }
+    }
+}
+
+pub def cpuF32ToBf16(src: ForeignPtr, dstBf16: ForeignPtr, n: Int): Void =
+    withForeignPtr(src, (ps) ->
+        withForeignPtr(dstBf16, (pd) -> {
+            let i = cellNew(0);
+            while (cellGet(i) < n) {
+                let idx = cellGet(i);
+                let bits = scopedPtrReadI32Le(ps, idx * 4) & 4294967295;
+                let absBits = bits & 2147483647;
+                let bf = if (absBits > 2139095040) {
+                    ((bits >> 16) | 64) & 65535
+                } else {
+                    let lsb = (bits >> 16) & 1;
+                    ((bits + 32767 + lsb) >> 16) & 65535
+                };
+                scopedPtrSetByte(pd, idx * 2, bf & 255);
+                scopedPtrSetByte(pd, idx * 2 + 1, (bf >> 8) & 255);
+                cellSet(i, idx + 1)
+            }
+        })
+    )
+
+pub def cpuBf16ToF32(srcBf16: ForeignPtr, dst: ForeignPtr, n: Int): Void =
+    withForeignPtr(srcBf16, (ps) ->
+        withForeignPtr(dst, (pd) -> {
+            let i = cellNew(0);
+            while (cellGet(i) < n) {
+                let idx = cellGet(i);
+                let lo = scopedPtrByteAt(ps, idx * 2) & 255;
+                let hi = scopedPtrByteAt(ps, idx * 2 + 1) & 255;
+                let bf = lo | (hi << 8);
+                scopedPtrWriteI32Le(pd, idx * 4, bf << 16);
+                cellSet(i, idx + 1)
+            }
+        })
+    )
+
+pub def cpuQuantizeFp8E4M3(src: ForeignPtr, dstFp8: ForeignPtr, dstScale: ForeignPtr, n: Int): Void =
+    withForeignPtr(src, (ps) ->
+        withForeignPtr(dstFp8, (pd) ->
+            withForeignPtr(dstScale, (psc) -> {
+                let amax = cellNew(0.0);
+                let i = cellNew(0);
+                while (cellGet(i) < n) {
+                    let off = cellGet(i) * 4;
+                    let bits = scopedPtrReadI32Le(ps, off) & 4294967295;
+                    if ((bits & 2139095040) != 2139095040) {
+                        let v = f32ToFloat(scopedPtrReadF32Le(ps, off));
+                        let av = if (v < 0.0) -v else v;
+                        if (av > cellGet(amax)) cellSet(amax, av) else ()
+                    } else ();
+                    cellSet(i, cellGet(i) + 1)
+                };
+                let am = cellGet(amax);
+                let scRaw = if (am > 0.0) am / 448.0 else 1.0;
+                let sc = if (am > 0.0 && scRaw < 1.0e-37) 1.0e-37 else scRaw;
+                scopedPtrWriteF32Le(psc, 0, floatToF32(sc));
+                let invSc = 1.0 / sc;
+                cellSet(i, 0);
+                while (cellGet(i) < n) {
+                    let idx = cellGet(i);
+                    let v = f32ToFloat(scopedPtrReadF32Le(ps, idx * 4));
+                    scopedPtrSetByte(pd, idx, f32ToE4m3Byte(floatToF32(v * invSc)));
+                    cellSet(i, idx + 1)
+                }
+            })
+        )
+    )
+
+pub def cpuDequantizeFp8E4M3(srcFp8: ForeignPtr, scaleBuf: ForeignPtr, dst: ForeignPtr, n: Int): Void =
+    withForeignPtr(srcFp8, (ps) ->
+        withForeignPtr(scaleBuf, (psc) ->
+            withForeignPtr(dst, (pd) -> {
+                let sc = scopedPtrReadF32Le(psc, 0);
+                let i = cellNew(0);
+                while (cellGet(i) < n) {
+                    let idx = cellGet(i);
+                    let b = scopedPtrByteAt(ps, idx) & 255;
+                    scopedPtrWriteF32Le(pd, idx * 4, e4m3ByteToF32(b) * sc);
+                    cellSet(i, idx + 1)
+                }
+            })
+        )
+    )
