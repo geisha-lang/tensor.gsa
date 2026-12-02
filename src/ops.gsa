@@ -9,8 +9,10 @@ use tensor.backend.{Device, Cpu, devId, sgemmCpu, bgemmCpu}
 use tensor.cpu.{
     cpuCopyAt, cpuBinopSame, cpuScale, cpuAddScalar, cpuPowScalarFwd, cpuPowScalarBwd,
     cpuClampFwd, cpuClampBwd, cpuLeakyReluFwd, cpuLeakyReluBwd,
+    cpuBcastVecScalar, cpuBcast2dRow, cpuBcast2dCol, cpuBcast3dMid,
+    cpuReduceAllToBuf, cpuReduce2dOuter, cpuReduce2dInner, cpuReduce3dMid, cpuReduce3dOuterInner,
     cpuBcastBinop, cpuBcastReduceSum, cpuUnaryFwd, cpuUnaryBwd,
-    cpuSliceAxisFwd, cpuSliceAxisBwd, cpuSumAxis, cpuMaxAxis, cpuMaxAxisBwd, cpuSumAll, cpuSumSq,
+    cpuSliceAxisFwd, cpuSliceAxisBwd, cpuSumAxis, cpuSumAxisBwd, cpuMaxAxis, cpuMaxAxisBwd, cpuSumAll, cpuSumSq,
     cpuRmsNormFwd, cpuRmsNormBwd, cpuLayerNormFwd, cpuLayerNormBwd,
     cpuL2NormLastFwd, cpuL2NormLastBwd, cpuSoftmaxFwd, cpuSoftmaxBwd,
     cpuLogSumExpFwd, cpuLogSumExpBwd, cpuCrossEntropyFwd, cpuCrossEntropyBwd,
@@ -46,20 +48,161 @@ use tensor.metal.{
 }
 
 // ============================================================================
-// Internal Broadcasting & Reduction Helpers
+// Internal Broadcasting & Reduction Helpers (with Dimension Coalescing)
 // ============================================================================
+
+// Coalesce `(outShape, aStrides, bStrides)` by dropping size-1 axes and merging
+// contiguous adjacent axes (from innermost outward), minimizing rank for SIMD dispatch.
+def coalesceBcast2(sh: List Int, sa: List Int, sb: List Int): List (Int, Int, Int) = {
+    let csh = cellNew(listRev(sh));
+    let csa = cellNew(listRev(sa));
+    let csb = cellNew(listRev(sb));
+    let acc = cellNew(Nil);
+    while (match (cellGet(csh), cellGet(csa), cellGet(csb)) { (Cons(_, _), Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+        match (cellGet(csh), cellGet(csa), cellGet(csb)) {
+            (Cons(d, rsh), Cons(xa, rsa), Cons(xb, rsb)) -> {
+                if (d != 1) {
+                    match cellGet(acc) {
+                        Cons((dn, xan, xbn), rest) ->
+                            if (xa == xan * dn && xb == xbn * dn) cellSet(acc, Cons((d * dn, xan, xbn), rest))
+                            else cellSet(acc, Cons((d, xa, xb), cellGet(acc))),
+                        Nil -> cellSet(acc, Cons((d, xa, xb), Nil)),
+                    }
+                } else ();
+                cellSet(csh, rsh);
+                cellSet(csa, rsa);
+                cellSet(csb, rsb)
+            },
+            _ -> (),
+        }
+    };
+    cellGet(acc)
+}
+
+def coalesceReduce1(sh: List Int, sd: List Int): List (Int, Int) = {
+    let csh = cellNew(listRev(sh));
+    let csd = cellNew(listRev(sd));
+    let acc = cellNew(Nil);
+    while (match (cellGet(csh), cellGet(csd)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+        match (cellGet(csh), cellGet(csd)) {
+            (Cons(d, rsh), Cons(xd, rsd)) -> {
+                if (d != 1) {
+                    match cellGet(acc) {
+                        Cons((dn, xdn), rest) ->
+                            if (xd == xdn * dn) cellSet(acc, Cons((d * dn, xdn), rest))
+                            else cellSet(acc, Cons((d, xd), cellGet(acc))),
+                        Nil -> cellSet(acc, Cons((d, xd), Nil)),
+                    }
+                } else ();
+                cellSet(csh, rsh);
+                cellSet(csd, rsd)
+            },
+            _ -> (),
+        }
+    };
+    cellGet(acc)
+}
+
+def dispatchCpuBcastBinop(op: Int, outSh: List Int, aSh: List Int, bSh: List Int, a: Tensor, b: Tensor, out: Tensor): Void = {
+    let saList = broadcastStrides(aSh, outSh);
+    let sbList = broadcastStrides(bSh, outSh);
+    let coal = coalesceBcast2(outSh, saList, sbList);
+    match coal {
+        Nil -> cpuBinopSame(op, a.buf, b.buf, out.buf, 1),
+        Cons((n, sa0, sb0), Nil) ->
+            if (sa0 == 1 && sb0 == 1) cpuBinopSame(op, a.buf, b.buf, out.buf, n)
+            else if (sa0 == 1 && sb0 == 0) cpuBcastVecScalar(op, a.buf, b.buf, out.buf, n, true)
+            else if (sa0 == 0 && sb0 == 1) cpuBcastVecScalar(op, a.buf, b.buf, out.buf, n, false)
+            else if (sa0 == 0 && sb0 == 0) cpuBcastVecScalar(op, a.buf, b.buf, out.buf, n, true)
+            else {
+                let shBuf = packI32List(outSh);
+                let saBuf = packI32List(saList);
+                let sbBuf = packI32List(sbList);
+                cpuBcastBinop(op, listLen(outSh), out.numel, shBuf, saBuf, sbBuf, a.buf, b.buf, out.buf)
+            },
+        Cons((d0, sa0, sb0), Cons((d1, sa1, sb1), Nil)) ->
+            if (sa0 == d1 && sa1 == 1 && sb0 == 0 && sb1 == 1) cpuBcast2dRow(op, a.buf, b.buf, out.buf, d0, d1, true)
+            else if (sa0 == 0 && sa1 == 1 && sb0 == d1 && sb1 == 1) cpuBcast2dRow(op, a.buf, b.buf, out.buf, d0, d1, false)
+            else if (sa0 == d1 && sa1 == 1 && sb0 == 1 && sb1 == 0) cpuBcast2dCol(op, a.buf, b.buf, out.buf, d0, d1, true)
+            else if (sa0 == 1 && sa1 == 0 && sb0 == d1 && sb1 == 1) cpuBcast2dCol(op, a.buf, b.buf, out.buf, d0, d1, false)
+            else {
+                let shBuf = packI32List(outSh);
+                let saBuf = packI32List(saList);
+                let sbBuf = packI32List(sbList);
+                cpuBcastBinop(op, listLen(outSh), out.numel, shBuf, saBuf, sbBuf, a.buf, b.buf, out.buf)
+            },
+        Cons((d0, sa0, sb0), Cons((d1, sa1, sb1), Cons((d2, sa2, sb2), Nil))) ->
+            if (sa0 == d1 * d2 && sa1 == d2 && sa2 == 1 && sb0 == d2 && sb1 == 0 && sb2 == 1)
+                cpuBcast3dMid(op, a.buf, b.buf, out.buf, d0, d1, d2, true)
+            else if (sa0 == d2 && sa1 == 0 && sa2 == 1 && sb0 == d1 * d2 && sb1 == d2 && sb2 == 1)
+                cpuBcast3dMid(op, a.buf, b.buf, out.buf, d0, d1, d2, false)
+            else {
+                let shBuf = packI32List(outSh);
+                let saBuf = packI32List(saList);
+                let sbBuf = packI32List(sbList);
+                cpuBcastBinop(op, listLen(outSh), out.numel, shBuf, saBuf, sbBuf, a.buf, b.buf, out.buf)
+            },
+        _ -> {
+            let shBuf = packI32List(outSh);
+            let saBuf = packI32List(saList);
+            let sbBuf = packI32List(sbList);
+            cpuBcastBinop(op, listLen(outSh), out.numel, shBuf, saBuf, sbBuf, a.buf, b.buf, out.buf)
+        },
+    }
+}
+
+def dispatchCpuBcastReduceSum(srcSh: List Int, targetSh: List Int, g: Tensor, out: Tensor): Void =
+    if (out.numel == 1) {
+        cpuReduceAllToBuf(g.buf, out.buf, g.numel)
+    } else {
+        let stList = broadcastStrides(targetSh, srcSh);
+        let coal = coalesceReduce1(srcSh, stList);
+        match coal {
+            Nil -> cpuReduceAllToBuf(g.buf, out.buf, g.numel),
+            Cons((n, s0), Nil) ->
+                if (s0 == 0) cpuReduceAllToBuf(g.buf, out.buf, n)
+                else if (s0 == 1) cpuCopyAt(out.buf, 0, g.buf, 0, n)
+                else {
+                    let shBuf = packI32List(srcSh);
+                    let stBuf = packI32List(stList);
+                    cpuBcastReduceSum(listLen(srcSh), g.numel, out.numel, shBuf, stBuf, g.buf, out.buf)
+                },
+            Cons((d0, s0), Cons((d1, s1), Nil)) ->
+                if (s0 == 0 && s1 == 1) cpuReduce2dOuter(g.buf, out.buf, d0, d1)
+                else if (s0 == 1 && s1 == 0) cpuReduce2dInner(g.buf, out.buf, d0, d1)
+                else {
+                    let shBuf = packI32List(srcSh);
+                    let stBuf = packI32List(stList);
+                    cpuBcastReduceSum(listLen(srcSh), g.numel, out.numel, shBuf, stBuf, g.buf, out.buf)
+                },
+            Cons((d0, s0), Cons((d1, s1), Cons((d2, s2), Nil))) ->
+                if (s0 == d2 && s1 == 0 && s2 == 1) cpuReduce3dMid(g.buf, out.buf, d0, d1, d2)
+                else if (s0 == 0 && s1 == 1 && s2 == 0) cpuReduce3dOuterInner(g.buf, out.buf, d0, d1, d2)
+                else {
+                    let shBuf = packI32List(srcSh);
+                    let stBuf = packI32List(stList);
+                    cpuBcastReduceSum(listLen(srcSh), g.numel, out.numel, shBuf, stBuf, g.buf, out.buf)
+                },
+            _ -> {
+                let shBuf = packI32List(srcSh);
+                let stBuf = packI32List(stList);
+                cpuBcastReduceSum(listLen(srcSh), g.numel, out.numel, shBuf, stBuf, g.buf, out.buf)
+            },
+        }
+    }
 
 def unbroadcastRaw(g: Tensor, targetShape: List Int): Tensor =
     if (shapeEq(g.shape, targetShape)) g
     else {
         let out = allocTensorOn(targetShape, g.device);
-        let nd = listLen(g.shape);
-        let shBuf = packI32List(g.shape);
-        let stBuf = packI32List(broadcastStrides(targetShape, g.shape));
-        if (isCuda(g.device)) cudaBcastReduceSum(devId(g.device), nd, g.numel, out.numel, shBuf, stBuf, g.buf, out.buf)
-        else {
+        if (isCuda(g.device)) {
+            let nd = listLen(g.shape);
+            let shBuf = packI32List(g.shape);
+            let stBuf = packI32List(broadcastStrides(targetShape, g.shape));
+            cudaBcastReduceSum(devId(g.device), nd, g.numel, out.numel, shBuf, stBuf, g.buf, out.buf)
+        } else {
             syncDevice(g.device);
-            cpuBcastReduceSum(nd, g.numel, out.numel, shBuf, stBuf, g.buf, out.buf)
+            dispatchCpuBcastReduceSum(g.shape, targetShape, g, out)
         };
         out
     }
@@ -79,13 +222,14 @@ def rawBinop(op: Int, a: Tensor, b: Tensor): Tensor =
         let out = allocTensorOn(outSh, a.device);
         if (out.numel == 0) out
         else {
-            let shBuf = packI32List(outSh);
-            let saBuf = packI32List(broadcastStrides(a.shape, outSh));
-            let sbBuf = packI32List(broadcastStrides(b.shape, outSh));
-            if (isCuda(a.device)) cudaBcastBinop(devId(a.device), op, listLen(outSh), out.numel, shBuf, saBuf, sbBuf, a.buf, b.buf, out.buf)
-            else {
+            if (isCuda(a.device)) {
+                let shBuf = packI32List(outSh);
+                let saBuf = packI32List(broadcastStrides(a.shape, outSh));
+                let sbBuf = packI32List(broadcastStrides(b.shape, outSh));
+                cudaBcastBinop(devId(a.device), op, listLen(outSh), out.numel, shBuf, saBuf, sbBuf, a.buf, b.buf, out.buf)
+            } else {
                 syncDevice(a.device);
-                cpuBcastBinop(op, listLen(outSh), out.numel, shBuf, saBuf, sbBuf, a.buf, b.buf, out.buf)
+                dispatchCpuBcastBinop(op, outSh, a.shape, b.shape, a, b, out)
             };
             out
         }
@@ -830,11 +974,18 @@ pub def sumAxis(x: Tensor, axis: Int, keepDim: Bool): Tensor = {
     else { syncDevice(x.device); cpuSumAxis(x.buf, out.buf, outer, dim, inner) };
     let xid = x.nodeId;
     let xSh = x.shape;
-    customVjp([xid], out, (g: Tensor) -> {
-        let gKeep = Tensor { buf: g.buf, gpuBuf: g.gpuBuf, shape: keepSh, numel: g.numel, device: g.device, nodeId: -1, irId: -1, version: g.version };
-        let z = zerosOn(xSh, g.device);
-        [(xid, rawBinop(0, z, gKeep))]
-    })
+    customVjp([xid], out, (g: Tensor) ->
+        if (isCuda(g.device)) {
+            let gKeep = Tensor { buf: g.buf, gpuBuf: g.gpuBuf, shape: keepSh, numel: g.numel, device: g.device, nodeId: -1, irId: -1, version: g.version };
+            let z = zerosOn(xSh, g.device);
+            [(xid, rawBinop(0, z, gKeep))]
+        } else {
+            let gx = allocTensorOn(xSh, g.device);
+            syncDevice(g.device);
+            cpuSumAxisBwd(g.buf, gx.buf, outer, dim, inner);
+            [(xid, gx)]
+        }
+    )
 }
 
 pub def meanAxis(x: Tensor, axis: Int, keepDim: Bool): Tensor = {
