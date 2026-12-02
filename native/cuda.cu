@@ -1487,7 +1487,10 @@ static void *ensure_dev_scratch(int32_t dev_id, void **bufs, size_t *caps, size_
     if (bufs[slot] != NULL) {
         if (cudaFreeAsync(bufs[slot], 0) != cudaSuccess) {
             (void)cudaGetLastError();
-            cudaFree(bufs[slot]);
+            if (cudaFree(bufs[slot]) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return NULL;
+            }
         }
         bufs[slot] = NULL;
         caps[slot] = 0;
@@ -1497,7 +1500,10 @@ static void *ensure_dev_scratch(int32_t dev_id, void **bufs, size_t *caps, size_
     void *p = NULL;
     if (cudaMallocAsync(&p, alloc_sz, 0) != cudaSuccess) {
         (void)cudaGetLastError();
-        if (cudaMalloc(&p, alloc_sz) != cudaSuccess) return NULL;
+        if (cudaMalloc(&p, alloc_sz) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return NULL;
+        }
     }
     bufs[slot] = p;
     caps[slot] = alloc_sz;
@@ -1513,6 +1519,8 @@ static uint32_t *ensure_fp8_meta(int32_t dev_id) {
         void *p = NULL;
         if (cudaMalloc(&p, 2 * sizeof(uint32_t)) == cudaSuccess) {
             g_fp8_meta_buf[slot] = (uint32_t *)p;
+        } else {
+            (void)cudaGetLastError();
         }
     }
     return g_fp8_meta_buf[slot];
