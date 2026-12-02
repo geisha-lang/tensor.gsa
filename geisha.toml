@@ -31,4 +31,4 @@ compiler = "nvcc"
 c_sources = ["native/cuda.cu"]
 defines = ["GS_TENSOR_CUDA"]
 c_flags = ["-O3"]
-link_flags = ["-L/usr/local/cuda/lib64", "-Wl,-rpath,/usr/local/cuda/lib64", "-lcudart", "-lcublas", "-lstdc++"]
+link_flags = ["-L/usr/local/cuda/lib64", "-Wl,-rpath,/usr/local/cuda/lib64", "-lcudart", "-lcublas", "-lcublasLt", "-lstdc++"]

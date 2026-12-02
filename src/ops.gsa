@@ -27,10 +27,12 @@ use tensor.cuda.{
     cudaL2NormLastFwd, cudaL2NormLastBwd, cudaSoftmaxFwd, cudaSoftmaxBwd,
     cudaLogSumExpFwd, cudaLogSumExpBwd, cudaCrossEntropyFwd, cudaCrossEntropyBwd,
     cudaEmbeddingFwd, cudaEmbeddingBwd, cudaRope,
-    cudaTranspose2d, cudaTranspose0213, cudaCausalMaskAdd
+    cudaTranspose2d, cudaTranspose0213, cudaCausalMaskAdd,
+    cudaGemmNTBf16, cudaGemmNNBf16, cudaGemmNTFp8
 }
 use tensor.tensor.{
-    Tensor, IntTensor, allocTensorOn, fullOn, zerosOn, cloneTensor, detach, item, axpyInPlace,
+    Tensor, IntTensor, Bf16Weight, Fp8Weight, bf16WeightToTensor, fp8WeightToTensor,
+    allocTensorOn, fullOn, zerosOn, cloneTensor, detach, item, axpyInPlace,
     shapeEq, dimAt, normalizeAxis, broadcastShape, broadcastStrides, packI32List, customVjp,
     isMetal, isCuda, syncDevice, checkSavedVersion,
     IrOp, IrBin, IrUnary, IrScale, IrAddScalar, IrPowScalar, IrClamp, IrLeakyRelu,
@@ -374,6 +376,61 @@ pub def matmulNT(x: Tensor, w: Tensor): Tensor = {
         dispatchSgemm(false, false, rows, inDim, outDim, g, wd, gx);
         dispatchSgemm(true, false, outDim, inDim, rows, g, xd, gw);
         [(xid, gx), (wid, gw)]
+    })
+}
+
+/// Matrix multiply `x @ w^T` using a read-only `Bf16Weight` (`[outDim, inDim]`).
+/// On CUDA SM80+, converts activations `x` to BF16 in a reusable scratch buffer and runs native
+/// `CUDA_R_16BF` × `CUDA_R_16BF` → `CUDA_R_32F` Tensor Core GEMM; falls back safely on CPU/Metal/pre-Ampere.
+pub def matmulNTBf16(x: Tensor, w: Bf16Weight): Tensor = {
+    let outDim = dimAt(w.shape, 0);
+    let inDim = dimAt(w.shape, 1);
+    let rows = requireDivRows("matmulNTBf16", x.numel, inDim);
+    let outShape = replaceLastDim(x.shape, outDim);
+    let out = allocTensorOn(outShape, x.device);
+    if (isCuda(x.device)) {
+        cudaGemmNTBf16(devId(x.device), rows, outDim, inDim, x.buf, w.buf, out.buf)
+    } else {
+        let wF32 = bf16WeightToTensor(w);
+        dispatchSgemm(false, true, rows, outDim, inDim, x, wF32, out)
+    };
+    let xid = x.nodeId;
+    let xShape = x.shape;
+    customVjp([xid], out, (g: Tensor) -> {
+        let gx = allocTensorOn(xShape, g.device);
+        if (isCuda(g.device)) {
+            cudaGemmNNBf16(devId(g.device), rows, inDim, outDim, g.buf, w.buf, gx.buf)
+        } else {
+            let wF32 = bf16WeightToTensor(w);
+            dispatchSgemm(false, false, rows, inDim, outDim, g, wF32, gx)
+        };
+        [(xid, gx)]
+    })
+}
+
+/// Matrix multiply `x @ w^T` using a read-only `Fp8Weight` (`[outDim, inDim]`, E4M3 + per-tensor scale).
+/// On CUDA SM89+ (Ada/Hopper/Blackwell), dynamically quantizes `x` to E4M3 with zero host sync and runs
+/// `cublasLtMatmul` (`CUDA_R_8F_E4M3` × `CUDA_R_8F_E4M3` → `CUDA_R_32F`); automatically falls back on
+/// unsupported GPUs, unaligned shapes, CPU, or Metal.
+pub def matmulNTFp8(x: Tensor, w: Fp8Weight): Tensor = {
+    let outDim = dimAt(w.shape, 0);
+    let inDim = dimAt(w.shape, 1);
+    let rows = requireDivRows("matmulNTFp8", x.numel, inDim);
+    let outShape = replaceLastDim(x.shape, outDim);
+    let out = allocTensorOn(outShape, x.device);
+    if (isCuda(x.device)) {
+        cudaGemmNTFp8(devId(x.device), rows, outDim, inDim, x.buf, w.buf, w.scaleBuf, out.buf)
+    } else {
+        let wF32 = fp8WeightToTensor(w);
+        dispatchSgemm(false, true, rows, outDim, inDim, x, wF32, out)
+    };
+    let xid = x.nodeId;
+    let xShape = x.shape;
+    customVjp([xid], out, (g: Tensor) -> {
+        let gx = allocTensorOn(xShape, g.device);
+        let wF32 = fp8WeightToTensor(w);
+        dispatchSgemm(false, false, rows, inDim, outDim, g, wF32, gx);
+        [(xid, gx)]
     })
 }
 
