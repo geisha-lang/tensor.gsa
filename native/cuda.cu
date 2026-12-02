@@ -70,7 +70,10 @@ static inline int grid1d(int64_t n) { return (int)((n + 255) / 256); }
 
 static void cu_free_impl(void *ptr) {
     if (ptr) {
-        if (cudaFreeAsync(ptr, 0) != cudaSuccess) cudaFree(ptr);
+        if (cudaFreeAsync(ptr, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaFree(ptr);
+        }
     }
 }
 
@@ -95,6 +98,7 @@ void *gs_cu_alloc(int32_t dev_id, int64_t nbytes) {
     void *p = NULL;
     size_t sz = nbytes > 0 ? (size_t)nbytes : 64;
     if (cudaMallocAsync(&p, sz, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
         if (cudaMalloc(&p, sz) != cudaSuccess) return NULL;
     }
     return p;
@@ -1481,7 +1485,10 @@ static void *ensure_dev_scratch(int32_t dev_id, void **bufs, size_t *caps, size_
     cudaSetDevice(slot);
     ensure_mempool(slot);
     if (bufs[slot] != NULL) {
-        if (cudaFreeAsync(bufs[slot], 0) != cudaSuccess) cudaFree(bufs[slot]);
+        if (cudaFreeAsync(bufs[slot], 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaFree(bufs[slot]);
+        }
         bufs[slot] = NULL;
         caps[slot] = 0;
     }
@@ -1489,6 +1496,7 @@ static void *ensure_dev_scratch(int32_t dev_id, void **bufs, size_t *caps, size_
     if (alloc_sz < 4096) alloc_sz = 4096;
     void *p = NULL;
     if (cudaMallocAsync(&p, alloc_sz, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
         if (cudaMalloc(&p, alloc_sz) != cudaSuccess) return NULL;
     }
     bufs[slot] = p;
@@ -2010,8 +2018,10 @@ static cublasLtHandle_t get_cublaslt(int32_t slot) {
         size_t sz = 32ULL * 1024ULL * 1024ULL;
         void *p = NULL;
         if (cudaMalloc(&p, sz) != cudaSuccess) {
+            (void)cudaGetLastError();
             sz = 4ULL * 1024ULL * 1024ULL;
             if (cudaMalloc(&p, sz) != cudaSuccess) {
+                (void)cudaGetLastError();
                 sz = 0;
                 p = NULL;
             }
@@ -2345,14 +2355,22 @@ int32_t gs_cu_gemm_nt_fp8(
 ) {
     int32_t slot = valid_dev_slot(d);
     if (!set_dev_checked(slot)) return 0;
-    if (M <= 0 || N <= 0) return 1;
-    if (K <= 0) {
-        return cudaMemsetAsync(out_f32, 0, (size_t)M * (size_t)N * sizeof(float), 0) == cudaSuccess ? 1 : 0;
-    }
-    if (!x_f32 || !w_fp8 || !w_scale_dev || !out_f32) return 0;
 
     pthread_mutex_lock(&g_lowp_mutex);
     g_fp8_last_used_native[slot] = 0;
+    if (M <= 0 || N <= 0) {
+        pthread_mutex_unlock(&g_lowp_mutex);
+        return 1;
+    }
+    if (K <= 0) {
+        int32_t zok = cudaMemsetAsync(out_f32, 0, (size_t)M * (size_t)N * sizeof(float), 0) == cudaSuccess ? 1 : 0;
+        pthread_mutex_unlock(&g_lowp_mutex);
+        return zok;
+    }
+    if (!x_f32 || !w_fp8 || !w_scale_dev || !out_f32) {
+        pthread_mutex_unlock(&g_lowp_mutex);
+        return 0;
+    }
 #if GS_CUDA_HAS_FP8
     int32_t cc = get_compute_cap(slot);
     if (cc >= 89 && (K % 16 == 0) && (N % 16 == 0)) {

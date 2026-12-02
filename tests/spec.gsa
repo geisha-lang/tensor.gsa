@@ -649,7 +649,7 @@ def testLowPrecisionWeights(): Result Void String = {
     let dTiny = fp8WeightToTensor(toFp8Weight(tTiny));
     let _ = assertTrue("cpu_fp8_tiny_nonzero_preserved", absF(getAt(dTiny, 1) + 2.0e-34) < 5.0e-35)?;
 
-    let wZeroBig = bf16WeightFromRawBytes(wBf16.buf, intToI64(0), [1000000000, 1000000000, 0], Cpu);
+    let wZeroBig = bf16WeightFromRawBytes(wBf16.buf, intToI64(0), [1000000000, 1000000000, 5, 0], Cpu);
     let _ = assertTrue("cpu_bf16_zero_large_dims_ok", wZeroBig.numel == 0)?;
 
     let wZeroOut = toBf16Weight(zeros([0, 4]));
@@ -734,6 +734,9 @@ def testLowPrecisionWeights(): Result Void String = {
         let yUnBf16 = toDevice(matmulNTBf16(xUnCu, toBf16Weight(wUnCu)), Cpu);
         let yUnFp8 = toDevice(matmulNTFp8(xUnCu, toFp8Weight(wUnCu)), Cpu);
         let _ = assertTrue("cuda_fp8_unaligned_uses_fallback", !cudaFp8LastUsedNative(0))?;
+        let _ = matmulNTFp8(xAlCu, wAlFp8);
+        let _ = matmulNTFp8(zerosOn([0, 128], Cuda(0)), wAlFp8);
+        let _ = assertTrue("cuda_fp8_zero_dim_clears_native_flag", !cudaFp8LastUsedNative(0))?;
         let _ = assertTrue("cuda_bf16_unaligned_rel_err", l2NormFloat(yUnBf16 - refUn) / refUnNorm < 2.0e-2)?;
         let _ = assertTrue("cuda_fp8_unaligned_rel_err", l2NormFloat(yUnFp8 - refUn) / refUnNorm < 1.0e-1)?;
 

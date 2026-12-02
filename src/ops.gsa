@@ -511,16 +511,17 @@ pub def matmulNTBf16(x: Tensor, w: Bf16Weight): Tensor = {
 /// unsupported GPUs, unaligned shapes, CPU, or Metal.
 pub def matmulNTFp8(x: Tensor, w: Fp8Weight): Tensor = {
     let (rows, outDim, inDim, outShape) = validateLowpMatmulNT("matmulNTFp8", x, w.shape, w.device);
-    let out = if (inDim == 0) zerosOn(outShape, x.device)
-              else {
+    let out = if (inDim == 0) {
+                  let o = zerosOn(outShape, x.device);
+                  if (isCuda(x.device)) cudaGemmNTFp8(devId(x.device), rows, outDim, 0, x.buf, w.buf, w.scaleBuf, o.buf) else ();
+                  o
+              } else {
                   let o = allocTensorOn(outShape, x.device);
-                  if (rows > 0 && outDim > 0) {
-                      if (isCuda(x.device)) {
-                          cudaGemmNTFp8(devId(x.device), rows, outDim, inDim, x.buf, w.buf, w.scaleBuf, o.buf)
-                      } else {
-                          let wF32 = fp8WeightToTensor(w);
-                          dispatchSgemm(false, true, rows, outDim, inDim, x, wF32, o)
-                      }
+                  if (isCuda(x.device)) {
+                      cudaGemmNTFp8(devId(x.device), rows, outDim, inDim, x.buf, w.buf, w.scaleBuf, o.buf)
+                  } else if (rows > 0 && outDim > 0) {
+                      let wF32 = fp8WeightToTensor(w);
+                      dispatchSgemm(false, true, rows, outDim, inDim, x, wF32, o)
                   } else ();
                   o
               };
