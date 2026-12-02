@@ -39,15 +39,31 @@ extern "objc_msgSend" def msg3_poo_opt(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr
 extern "objc_msgSend" def msg3_v_pi64i64(obj: Ptr, sel: Ptr, a: Option Ptr, b: Int64, c: Int64): Void
 extern "objc_msgSend" def msg3_v_spi64i64(obj: Ptr, sel: Ptr, a: ScopedPtr, b: Int64, c: Int64): Void
 extern "objc_msgSend" def msg4_v_pppp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr, c: Ptr, d: Ptr): Void
-extern "objc_msgSend" def msg4_desc(obj: Ptr, sel: Ptr, rows: Int64, cols: Int64, rowBytes: Int64, dtype: Int): Ptr
-extern "objc_msgSend" def msg6_bdesc(obj: Ptr, sel: Ptr, rows: Int64, cols: Int64, matrices: Int64, rowBytes: Int64, matBytes: Int64, dtype: Int): Ptr
+extern "objc_msgSend" def msg4_raw_desc(obj: Ptr, sel: Ptr, rows: Int64, cols: Int64, rowBytes: Int64, dtype: Int32): Ptr
+extern "objc_msgSend" def msg6_raw_bdesc(obj: Ptr, sel: Ptr, rows: Int64, cols: Int64, matrices: Int64, rowBytes: Int64, matBytes: Int64, dtype: Int32): Ptr
 extern "objc_msgSend" def msg2_v_spsp(obj: Ptr, sel: Ptr, a: ScopedPtr, b: ScopedPtr): Void
-extern "objc_msgSend" def msg8_mps_mm(
+extern "objc_msgSend" def msg8_raw_mps_mm(
+    obj: Ptr, sel: Ptr,
+    dev: Ptr, transL: Int32, transR: Int32,
+    resRows: Int64, resCols: Int64, innerCols: Int64,
+    alpha: Float, beta: Float
+): Ptr
+
+def msg4_desc(obj: Ptr, sel: Ptr, rows: Int64, cols: Int64, rowBytes: Int64, dtype: Int): Ptr =
+    msg4_raw_desc(obj, sel, rows, cols, rowBytes, intToI32(dtype))
+def msg6_bdesc(obj: Ptr, sel: Ptr, rows: Int64, cols: Int64, matrices: Int64, rowBytes: Int64, matBytes: Int64, dtype: Int): Ptr =
+    msg6_raw_bdesc(obj, sel, rows, cols, matrices, rowBytes, matBytes, intToI32(dtype))
+def msg8_mps_mm(
     obj: Ptr, sel: Ptr,
     dev: Ptr, transL: Int, transR: Int,
     resRows: Int64, resCols: Int64, innerCols: Int64,
     alpha: Float, beta: Float
-): Ptr
+): Ptr = msg8_raw_mps_mm(
+    obj, sel,
+    dev, intToI32(transL), intToI32(transR),
+    resRows, resCols, innerCols,
+    alpha, beta
+)
 
 // ============================================================================
 // Runtime MSL Compute Shader Library
