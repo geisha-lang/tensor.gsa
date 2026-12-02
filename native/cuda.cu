@@ -127,19 +127,23 @@ void gs_cu_d2d(int32_t d, void *dst, const void *src, int64_t n) {
     if (n > 0 && dst != src) cudaMemcpyAsync(dst, src, (size_t)n, cudaMemcpyDeviceToDevice, 0);
 }
 
-void gs_cu_sgemm(
+static int32_t sgemm_checked(
     int32_t d, int32_t ta, int32_t tb,
     int32_t M, int32_t N, int32_t K,
     float alpha, const float *A, const float *B, float beta, float *C
 ) {
-    if (M <= 0 || N <= 0 || K <= 0) return;
+    if (M <= 0 || N <= 0 || K <= 0) return 1;
+    if (d < 0 || d >= 16) return 0;
+    if (cudaSetDevice(d) != cudaSuccess) return 0;
     cublasHandle_t h = get_cublas(d);
+    if (!h) return 0;
     cublasOperation_t opB = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublasOperation_t opA = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
     int ldb = tb ? K : N;
     int lda = ta ? M : K;
+    cublasStatus_t st;
     if (g_cuda_bf16_gemm) {
-        cublasGemmEx(
+        st = cublasGemmEx(
             h, opB, opA, N, M, K, &alpha,
             B, CUDA_R_32F, ldb,
             A, CUDA_R_32F, lda,
@@ -147,8 +151,17 @@ void gs_cu_sgemm(
             CUBLAS_COMPUTE_32F_FAST_16BF, CUBLAS_GEMM_DEFAULT_TENSOR_OP
         );
     } else {
-        cublasSgemm(h, opB, opA, N, M, K, &alpha, B, ldb, A, lda, &beta, C, N);
+        st = cublasSgemm(h, opB, opA, N, M, K, &alpha, B, ldb, A, lda, &beta, C, N);
     }
+    return st == CUBLAS_STATUS_SUCCESS ? 1 : 0;
+}
+
+void gs_cu_sgemm(
+    int32_t d, int32_t ta, int32_t tb,
+    int32_t M, int32_t N, int32_t K,
+    float alpha, const float *A, const float *B, float beta, float *C
+) {
+    (void)sgemm_checked(d, ta, tb, M, N, K, alpha, A, B, beta, C);
 }
 
 void gs_cu_bgemm(
@@ -1432,9 +1445,18 @@ static size_t g_dequant_bf16_cap[16] = {0};
 static void *g_dequant_f32_scratch[16] = {NULL};
 static size_t g_dequant_f32_cap[16] = {0};
 static uint32_t *g_fp8_meta_buf[16] = {NULL}; // [0]: amax_u32, [1]: scale_x_f32
+static int32_t g_fp8_last_used_native[16] = {0};
 
 static int32_t valid_dev_slot(int32_t dev_id) {
     return (dev_id >= 0 && dev_id < 16) ? dev_id : -1;
+}
+
+static int32_t set_dev_checked(int32_t slot) {
+    return (slot >= 0 && slot < 16 && cudaSetDevice(slot) == cudaSuccess) ? 1 : 0;
+}
+
+static int32_t launch_ok(void) {
+    return cudaGetLastError() == cudaSuccess ? 1 : 0;
 }
 
 static int32_t get_compute_cap(int32_t dev_id) {
@@ -1566,13 +1588,13 @@ __device__ __forceinline__ uint8_t gs_f32_to_fp8_e4m3(float v) {
     if (abs_u == 0U) return sign; // preserve +/-0.0
     int32_t exp = (int32_t)(abs_u >> 23) - 127;
     uint32_t mant = (abs_u & 0x7FFFFFU) | 0x800000U;
-    if (exp < -9) return sign; // underflow to signed zero
+    if (exp < -10) return sign; // strictly below midpoint (1/1024) of 0 and min subnormal (1/512)
     if (exp < -6) {
-        // Subnormal E4M3: shift right by (-6 - exp) + 20 = 14 - exp
+        // Subnormal E4M3 (including exp == -10 for exact ties-to-even around 1/1024)
         int32_t shift = 14 - exp;
         uint32_t half = 1U << (shift - 1);
-        uint32_t q = mant >> shift;
-        uint32_t rem = mant & ((1U << shift) - 1U);
+        uint32_t q = (shift >= 24) ? 0U : (mant >> shift);
+        uint32_t rem = (shift >= 24) ? mant : (mant & ((1U << shift) - 1U));
         if (rem > half || (rem == half && (q & 1U))) q++;
         if (q >= 8U) return (uint8_t)(sign | 0x08U);
         return (uint8_t)(sign | q);
@@ -1737,7 +1759,7 @@ __global__ void k_amax_bf16_scalar(const uint16_t * __restrict__ src, int64_t n,
 __device__ __forceinline__ float gs_scale_from_amax(float amax) {
     if (amax <= 0.0f || !isfinite(amax)) return 1.0f;
     float s = amax / 448.0f;
-    return (s < 1e-30f) ? 1e-30f : s;
+    return (s < 1e-37f) ? 1e-37f : s;
 }
 
 __global__ void k_f32_to_fp8_e4m3_dynamic(
@@ -2109,44 +2131,45 @@ static int32_t gemm_nt_bf16_locked(
     int32_t slot, int32_t M, int32_t N, int32_t K,
     const float *x_f32, const void *w_bf16, float *out_f32
 ) {
+    if (!set_dev_checked(slot)) return 0;
     if (M <= 0 || N <= 0) return 1;
     if (K <= 0) {
-        cudaSetDevice(slot);
-        cudaMemsetAsync(out_f32, 0, (size_t)M * (size_t)N * sizeof(float), 0);
-        return 1;
+        return cudaMemsetAsync(out_f32, 0, (size_t)M * (size_t)N * sizeof(float), 0) == cudaSuccess ? 1 : 0;
     }
     if (!x_f32 || !w_bf16 || !out_f32) return 0;
     int32_t cc = get_compute_cap(slot);
     if (cc >= 80) {
         int64_t x_elems = (int64_t)M * (int64_t)K;
         void *x_bf16 = ensure_dev_scratch(slot, g_bf16_act_scratch, g_bf16_act_cap, (size_t)x_elems * sizeof(uint16_t));
-        if (x_bf16) {
-            cudaSetDevice(slot);
+        if (x_bf16 && set_dev_checked(slot)) {
             launch_f32_to_bf16(x_f32, (uint16_t *)x_bf16, x_elems);
-            cublasHandle_t h = get_cublas(slot);
-            float alpha = 1.0f, beta = 0.0f;
-            cublasStatus_t st = cublasGemmEx(
-                h, CUBLAS_OP_T, CUBLAS_OP_N,
-                N, M, K,
-                &alpha,
-                w_bf16, CUDA_R_16BF, K,
-                x_bf16, CUDA_R_16BF, K,
-                &beta,
-                out_f32, CUDA_R_32F, N,
-                CUBLAS_COMPUTE_32F,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
-            if (st == CUBLAS_STATUS_SUCCESS) return 1;
+            if (launch_ok()) {
+                cublasHandle_t h = get_cublas(slot);
+                if (h) {
+                    float alpha = 1.0f, beta = 0.0f;
+                    cublasStatus_t st = cublasGemmEx(
+                        h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        N, M, K,
+                        &alpha,
+                        w_bf16, CUDA_R_16BF, K,
+                        x_bf16, CUDA_R_16BF, K,
+                        &beta,
+                        out_f32, CUDA_R_32F, N,
+                        CUBLAS_COMPUTE_32F,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                    );
+                    if (st == CUBLAS_STATUS_SUCCESS) return 1;
+                }
+            }
         }
     }
     // Fallback using dedicated FP32 dequant scratch (never aliases g_dequant_bf16_scratch)
     int64_t w_elems = (int64_t)N * (int64_t)K;
     float *w_f32 = (float *)ensure_dev_scratch(slot, g_dequant_f32_scratch, g_dequant_f32_cap, (size_t)w_elems * sizeof(float));
-    if (!w_f32) return 0;
-    cudaSetDevice(slot);
+    if (!w_f32 || !set_dev_checked(slot)) return 0;
     launch_bf16_to_f32((const uint16_t *)w_bf16, w_f32, w_elems);
-    gs_cu_sgemm(slot, 0, 1, M, N, K, 1.0f, x_f32, w_f32, 0.0f, out_f32);
-    return 1;
+    if (!launch_ok()) return 0;
+    return sgemm_checked(slot, 0, 1, M, N, K, 1.0f, x_f32, w_f32, 0.0f, out_f32);
 }
 
 extern "C" {
@@ -2171,18 +2194,31 @@ int32_t gs_cu_fp8_supported(int32_t d) {
 #endif
 }
 
-void gs_cu_f32_to_bf16(int32_t d, const float *src, void *dst, int64_t n) {
+int32_t gs_cu_fp8_last_used_native(int32_t d) {
     int32_t slot = valid_dev_slot(d);
-    if (slot < 0 || n <= 0 || !src || !dst) return;
-    cudaSetDevice(slot);
-    launch_f32_to_bf16(src, (uint16_t *)dst, n);
+    if (slot < 0) return 0;
+    pthread_mutex_lock(&g_lowp_mutex);
+    int32_t v = g_fp8_last_used_native[slot];
+    pthread_mutex_unlock(&g_lowp_mutex);
+    return v;
 }
 
-void gs_cu_bf16_to_f32(int32_t d, const void *src, float *dst, int64_t n) {
+int32_t gs_cu_f32_to_bf16(int32_t d, const float *src, void *dst, int64_t n) {
     int32_t slot = valid_dev_slot(d);
-    if (slot < 0 || n <= 0 || !src || !dst) return;
-    cudaSetDevice(slot);
+    if (!set_dev_checked(slot)) return 0;
+    if (n <= 0) return 1;
+    if (!src || !dst) return 0;
+    launch_f32_to_bf16(src, (uint16_t *)dst, n);
+    return launch_ok();
+}
+
+int32_t gs_cu_bf16_to_f32(int32_t d, const void *src, float *dst, int64_t n) {
+    int32_t slot = valid_dev_slot(d);
+    if (!set_dev_checked(slot)) return 0;
+    if (n <= 0) return 1;
+    if (!src || !dst) return 0;
     launch_bf16_to_f32((const uint16_t *)src, dst, n);
+    return launch_ok();
 }
 
 int32_t gs_cu_gemm_nt_bf16(
@@ -2202,12 +2238,10 @@ int32_t gs_cu_gemm_nn_bf16(
     const float *x_f32, const void *w_bf16, float *out_f32
 ) {
     int32_t slot = valid_dev_slot(d);
-    if (slot < 0) return 0;
+    if (!set_dev_checked(slot)) return 0;
     if (M <= 0 || N <= 0) return 1;
     if (K <= 0) {
-        cudaSetDevice(slot);
-        cudaMemsetAsync(out_f32, 0, (size_t)M * (size_t)N * sizeof(float), 0);
-        return 1;
+        return cudaMemsetAsync(out_f32, 0, (size_t)M * (size_t)N * sizeof(float), 0) == cudaSuccess ? 1 : 0;
     }
     if (!x_f32 || !w_bf16 || !out_f32) return 0;
     pthread_mutex_lock(&g_lowp_mutex);
@@ -2215,92 +2249,94 @@ int32_t gs_cu_gemm_nn_bf16(
     if (cc >= 80) {
         int64_t x_elems = (int64_t)M * (int64_t)K;
         void *x_bf16 = ensure_dev_scratch(slot, g_bf16_act_scratch, g_bf16_act_cap, (size_t)x_elems * sizeof(uint16_t));
-        if (x_bf16) {
-            cudaSetDevice(slot);
+        if (x_bf16 && set_dev_checked(slot)) {
             launch_f32_to_bf16(x_f32, (uint16_t *)x_bf16, x_elems);
-            cublasHandle_t h = get_cublas(slot);
-            float alpha = 1.0f, beta = 0.0f;
-            cublasStatus_t st = cublasGemmEx(
-                h, CUBLAS_OP_N, CUBLAS_OP_N,
-                N, M, K,
-                &alpha,
-                w_bf16, CUDA_R_16BF, N,
-                x_bf16, CUDA_R_16BF, K,
-                &beta,
-                out_f32, CUDA_R_32F, N,
-                CUBLAS_COMPUTE_32F,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
-            if (st == CUBLAS_STATUS_SUCCESS) {
-                pthread_mutex_unlock(&g_lowp_mutex);
-                return 1;
+            if (launch_ok()) {
+                cublasHandle_t h = get_cublas(slot);
+                if (h) {
+                    float alpha = 1.0f, beta = 0.0f;
+                    cublasStatus_t st = cublasGemmEx(
+                        h, CUBLAS_OP_N, CUBLAS_OP_N,
+                        N, M, K,
+                        &alpha,
+                        w_bf16, CUDA_R_16BF, N,
+                        x_bf16, CUDA_R_16BF, K,
+                        &beta,
+                        out_f32, CUDA_R_32F, N,
+                        CUBLAS_COMPUTE_32F,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                    );
+                    if (st == CUBLAS_STATUS_SUCCESS) {
+                        pthread_mutex_unlock(&g_lowp_mutex);
+                        return 1;
+                    }
+                }
             }
         }
     }
     int64_t w_elems = (int64_t)K * (int64_t)N;
     float *w_f32 = (float *)ensure_dev_scratch(slot, g_dequant_f32_scratch, g_dequant_f32_cap, (size_t)w_elems * sizeof(float));
-    if (!w_f32) {
+    if (!w_f32 || !set_dev_checked(slot)) {
         pthread_mutex_unlock(&g_lowp_mutex);
         return 0;
     }
-    cudaSetDevice(slot);
     launch_bf16_to_f32((const uint16_t *)w_bf16, w_f32, w_elems);
-    gs_cu_sgemm(slot, 0, 0, M, N, K, 1.0f, x_f32, w_f32, 0.0f, out_f32);
+    int32_t ok = launch_ok() ? sgemm_checked(slot, 0, 0, M, N, K, 1.0f, x_f32, w_f32, 0.0f, out_f32) : 0;
     pthread_mutex_unlock(&g_lowp_mutex);
-    return 1;
+    return ok;
 }
 
 int32_t gs_cu_quantize_fp8_e4m3(int32_t d, const float *src, void *dst, float *scale_dev, int64_t n) {
     int32_t slot = valid_dev_slot(d);
-    if (slot < 0 || !scale_dev) return 0;
+    if (!set_dev_checked(slot) || !scale_dev) return 0;
     if (n <= 0) {
-        cudaSetDevice(slot);
         k_write_f32_scalar<<<1, 1>>>(scale_dev, 1.0f);
-        return 1;
+        return launch_ok();
     }
     if (!src || !dst) return 0;
     pthread_mutex_lock(&g_lowp_mutex);
-    cudaSetDevice(slot);
+    int32_t ok = 0;
     uint32_t *meta = ensure_fp8_meta(slot);
-    if (!meta) {
-        pthread_mutex_unlock(&g_lowp_mutex);
-        return 0;
+    if (meta && set_dev_checked(slot) && cudaMemsetAsync(meta, 0, sizeof(uint32_t), 0) == cudaSuccess) {
+        launch_amax_f32(src, n, meta);
+        if (launch_ok()) {
+            launch_f32_to_fp8_dynamic(src, (uint8_t *)dst, meta, scale_dev, n);
+            ok = launch_ok();
+        }
     }
-    cudaMemsetAsync(meta, 0, sizeof(uint32_t), 0);
-    launch_amax_f32(src, n, meta);
-    launch_f32_to_fp8_dynamic(src, (uint8_t *)dst, meta, scale_dev, n);
     pthread_mutex_unlock(&g_lowp_mutex);
-    return 1;
+    return ok;
 }
 
 int32_t gs_cu_bf16_to_fp8_e4m3(int32_t d, const void *src, void *dst, float *scale_dev, int64_t n) {
     int32_t slot = valid_dev_slot(d);
-    if (slot < 0 || !scale_dev) return 0;
+    if (!set_dev_checked(slot) || !scale_dev) return 0;
     if (n <= 0) {
-        cudaSetDevice(slot);
         k_write_f32_scalar<<<1, 1>>>(scale_dev, 1.0f);
-        return 1;
+        return launch_ok();
     }
     if (!src || !dst) return 0;
     pthread_mutex_lock(&g_lowp_mutex);
-    cudaSetDevice(slot);
+    int32_t ok = 0;
     uint32_t *meta = ensure_fp8_meta(slot);
-    if (!meta) {
-        pthread_mutex_unlock(&g_lowp_mutex);
-        return 0;
+    if (meta && set_dev_checked(slot) && cudaMemsetAsync(meta, 0, sizeof(uint32_t), 0) == cudaSuccess) {
+        launch_amax_bf16((const uint16_t *)src, n, meta);
+        if (launch_ok()) {
+            launch_bf16_to_fp8_dynamic((const uint16_t *)src, (uint8_t *)dst, meta, scale_dev, n);
+            ok = launch_ok();
+        }
     }
-    cudaMemsetAsync(meta, 0, sizeof(uint32_t), 0);
-    launch_amax_bf16((const uint16_t *)src, n, meta);
-    launch_bf16_to_fp8_dynamic((const uint16_t *)src, (uint8_t *)dst, meta, scale_dev, n);
     pthread_mutex_unlock(&g_lowp_mutex);
-    return 1;
+    return ok;
 }
 
-void gs_cu_dequantize_fp8_e4m3(int32_t d, const void *src, const float *scale_dev, float *dst, int64_t n) {
+int32_t gs_cu_dequantize_fp8_e4m3(int32_t d, const void *src, const float *scale_dev, float *dst, int64_t n) {
     int32_t slot = valid_dev_slot(d);
-    if (slot < 0 || n <= 0 || !src || !scale_dev || !dst) return;
-    cudaSetDevice(slot);
+    if (!set_dev_checked(slot)) return 0;
+    if (n <= 0) return 1;
+    if (!src || !scale_dev || !dst) return 0;
     launch_fp8_to_f32((const uint8_t *)src, scale_dev, dst, n);
+    return launch_ok();
 }
 
 int32_t gs_cu_gemm_nt_fp8(
@@ -2308,31 +2344,31 @@ int32_t gs_cu_gemm_nt_fp8(
     const float *x_f32, const void *w_fp8, const float *w_scale_dev, float *out_f32
 ) {
     int32_t slot = valid_dev_slot(d);
-    if (slot < 0) return 0;
+    if (!set_dev_checked(slot)) return 0;
     if (M <= 0 || N <= 0) return 1;
     if (K <= 0) {
-        cudaSetDevice(slot);
-        cudaMemsetAsync(out_f32, 0, (size_t)M * (size_t)N * sizeof(float), 0);
-        return 1;
+        return cudaMemsetAsync(out_f32, 0, (size_t)M * (size_t)N * sizeof(float), 0) == cudaSuccess ? 1 : 0;
     }
     if (!x_f32 || !w_fp8 || !w_scale_dev || !out_f32) return 0;
 
     pthread_mutex_lock(&g_lowp_mutex);
+    g_fp8_last_used_native[slot] = 0;
 #if GS_CUDA_HAS_FP8
     int32_t cc = get_compute_cap(slot);
     if (cc >= 89 && (K % 16 == 0) && (N % 16 == 0)) {
         int64_t x_elems = (int64_t)M * (int64_t)K;
         void *x_fp8 = ensure_dev_scratch(slot, g_fp8_act_scratch, g_fp8_act_cap, (size_t)x_elems);
         uint32_t *meta = ensure_fp8_meta(slot);
-        if (x_fp8 && meta) {
-            cudaSetDevice(slot);
+        if (x_fp8 && meta && set_dev_checked(slot) && cudaMemsetAsync(meta, 0, sizeof(uint32_t), 0) == cudaSuccess) {
             float *d_scale_x = (float *)(meta + 1);
-            cudaMemsetAsync(meta, 0, sizeof(uint32_t), 0);
             launch_amax_f32(x_f32, x_elems, meta);
-            launch_f32_to_fp8_dynamic(x_f32, (uint8_t *)x_fp8, meta, d_scale_x, x_elems);
-            if (run_cublaslt_fp8_nt(slot, M, N, K, w_fp8, w_scale_dev, x_fp8, d_scale_x, out_f32)) {
-                pthread_mutex_unlock(&g_lowp_mutex);
-                return 1;
+            if (launch_ok()) {
+                launch_f32_to_fp8_dynamic(x_f32, (uint8_t *)x_fp8, meta, d_scale_x, x_elems);
+                if (launch_ok() && run_cublaslt_fp8_nt(slot, M, N, K, w_fp8, w_scale_dev, x_fp8, d_scale_x, out_f32)) {
+                    g_fp8_last_used_native[slot] = 1;
+                    pthread_mutex_unlock(&g_lowp_mutex);
+                    return 1;
+                }
             }
         }
     }
@@ -2343,18 +2379,19 @@ int32_t gs_cu_gemm_nt_fp8(
     int32_t ok = 0;
     if (get_compute_cap(slot) >= 80) {
         void *w_bf16 = ensure_dev_scratch(slot, g_dequant_bf16_scratch, g_dequant_bf16_cap, (size_t)w_elems * sizeof(uint16_t));
-        if (w_bf16) {
-            cudaSetDevice(slot);
+        if (w_bf16 && set_dev_checked(slot)) {
             launch_fp8_to_bf16((const uint8_t *)w_fp8, w_scale_dev, (uint16_t *)w_bf16, w_elems);
-            ok = gemm_nt_bf16_locked(slot, M, N, K, x_f32, w_bf16, out_f32);
+            if (launch_ok()) {
+                ok = gemm_nt_bf16_locked(slot, M, N, K, x_f32, w_bf16, out_f32);
+            }
         }
     } else {
         float *w_f32 = (float *)ensure_dev_scratch(slot, g_dequant_f32_scratch, g_dequant_f32_cap, (size_t)w_elems * sizeof(float));
-        if (w_f32) {
-            cudaSetDevice(slot);
+        if (w_f32 && set_dev_checked(slot)) {
             launch_fp8_to_f32((const uint8_t *)w_fp8, w_scale_dev, w_f32, w_elems);
-            gs_cu_sgemm(slot, 0, 1, M, N, K, 1.0f, x_f32, w_f32, 0.0f, out_f32);
-            ok = 1;
+            if (launch_ok()) {
+                ok = sgemm_checked(slot, 0, 1, M, N, K, 1.0f, x_f32, w_f32, 0.0f, out_f32);
+            }
         }
     }
     pthread_mutex_unlock(&g_lowp_mutex);

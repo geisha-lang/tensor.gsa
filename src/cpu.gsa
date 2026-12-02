@@ -1262,12 +1262,12 @@ def f32ToE4m3Byte(v: Float32): Int = {
     else {
         let exp = (absU >> 23) - 127;
         let mant = (absU & 8388607) | 8388608;
-        if (exp < -9) sign
+        if (exp < -10) sign
         else if (exp < -6) {
             let shift = 14 - exp;
             let half = 1 << (shift - 1);
-            let q0 = mant >> shift;
-            let rem = mant & ((1 << shift) - 1);
+            let q0 = if (shift >= 24) 0 else (mant >> shift);
+            let rem = if (shift >= 24) mant else (mant & ((1 << shift) - 1));
             let q = if (rem > half || (rem == half && ((q0 & 1) != 0))) q0 + 1 else q0;
             if (q >= 8) sign | 8 else sign | q
         } else {
@@ -1338,7 +1338,7 @@ pub def cpuQuantizeFp8E4M3(src: ForeignPtr, dstFp8: ForeignPtr, dstScale: Foreig
                 };
                 let am = cellGet(amax);
                 let scRaw = if (am > 0.0) am / 448.0 else 1.0;
-                let sc = if (am > 0.0 && scRaw < 1.0e-30) 1.0e-30 else scRaw;
+                let sc = if (am > 0.0 && scRaw < 1.0e-37) 1.0e-37 else scRaw;
                 scopedPtrWriteF32Le(psc, 0, floatToF32(sc));
                 let invSc = 1.0 / sc;
                 cellSet(i, 0);

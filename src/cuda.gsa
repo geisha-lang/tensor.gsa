@@ -106,13 +106,14 @@ extern noalloc "gs_cu_gradclip_batch_run" def c_raw_cu_gradclip_batch_run(dev: I
 extern noalloc "gs_cu_compute_cap" def c_raw_cu_compute_cap(dev: Int32): Int32
 extern noalloc "gs_cu_bf16_native_supported" def c_raw_cu_bf16_native_supported(dev: Int32): Int32
 extern noalloc "gs_cu_fp8_supported" def c_raw_cu_fp8_supported(dev: Int32): Int32
-extern noalloc "gs_cu_f32_to_bf16" def c_raw_cu_f32_to_bf16(dev: Int32, src: ScopedPtr, dst: ScopedPtr, n: Int64): Void
-extern noalloc "gs_cu_bf16_to_f32" def c_raw_cu_bf16_to_f32(dev: Int32, src: ScopedPtr, dst: ScopedPtr, n: Int64): Void
+extern noalloc "gs_cu_fp8_last_used_native" def c_raw_cu_fp8_last_used_native(dev: Int32): Int32
+extern noalloc "gs_cu_f32_to_bf16" def c_raw_cu_f32_to_bf16(dev: Int32, src: ScopedPtr, dst: ScopedPtr, n: Int64): Int32
+extern noalloc "gs_cu_bf16_to_f32" def c_raw_cu_bf16_to_f32(dev: Int32, src: ScopedPtr, dst: ScopedPtr, n: Int64): Int32
 extern noalloc "gs_cu_gemm_nt_bf16" def c_raw_cu_gemm_nt_bf16(dev: Int32, m: Int32, n: Int32, k: Int32, x: ScopedPtr, w: ScopedPtr, out: ScopedPtr): Int32
 extern noalloc "gs_cu_gemm_nn_bf16" def c_raw_cu_gemm_nn_bf16(dev: Int32, m: Int32, n: Int32, k: Int32, x: ScopedPtr, w: ScopedPtr, out: ScopedPtr): Int32
 extern noalloc "gs_cu_quantize_fp8_e4m3" def c_raw_cu_quantize_fp8_e4m3(dev: Int32, src: ScopedPtr, dst: ScopedPtr, scaleDev: ScopedPtr, n: Int64): Int32
 extern noalloc "gs_cu_bf16_to_fp8_e4m3" def c_raw_cu_bf16_to_fp8_e4m3(dev: Int32, src: ScopedPtr, dst: ScopedPtr, scaleDev: ScopedPtr, n: Int64): Int32
-extern noalloc "gs_cu_dequantize_fp8_e4m3" def c_raw_cu_dequantize_fp8_e4m3(dev: Int32, src: ScopedPtr, scaleDev: ScopedPtr, dst: ScopedPtr, n: Int64): Void
+extern noalloc "gs_cu_dequantize_fp8_e4m3" def c_raw_cu_dequantize_fp8_e4m3(dev: Int32, src: ScopedPtr, scaleDev: ScopedPtr, dst: ScopedPtr, n: Int64): Int32
 extern noalloc "gs_cu_gemm_nt_fp8" def c_raw_cu_gemm_nt_fp8(dev: Int32, m: Int32, n: Int32, k: Int32, x: ScopedPtr, w: ScopedPtr, wScaleDev: ScopedPtr, out: ScopedPtr): Int32
 
 def c_cu_device_count(): Int = i32ToInt(c_raw_cu_device_count())
@@ -228,8 +229,9 @@ def c_cu_gradclip_batch_run(dev: Int, maxNorm: Float32): Void = c_raw_cu_gradcli
 def c_cu_compute_cap(dev: Int): Int = i32ToInt(c_raw_cu_compute_cap(intToI32(dev)))
 def c_cu_bf16_native_supported(dev: Int): Int = i32ToInt(c_raw_cu_bf16_native_supported(intToI32(dev)))
 def c_cu_fp8_supported(dev: Int): Int = i32ToInt(c_raw_cu_fp8_supported(intToI32(dev)))
-def c_cu_f32_to_bf16(dev: Int, src: ScopedPtr, dst: ScopedPtr, n: Int64): Void = c_raw_cu_f32_to_bf16(intToI32(dev), src, dst, n)
-def c_cu_bf16_to_f32(dev: Int, src: ScopedPtr, dst: ScopedPtr, n: Int64): Void = c_raw_cu_bf16_to_f32(intToI32(dev), src, dst, n)
+def c_cu_fp8_last_used_native(dev: Int): Int = i32ToInt(c_raw_cu_fp8_last_used_native(intToI32(dev)))
+def c_cu_f32_to_bf16(dev: Int, src: ScopedPtr, dst: ScopedPtr, n: Int64): Int = i32ToInt(c_raw_cu_f32_to_bf16(intToI32(dev), src, dst, n))
+def c_cu_bf16_to_f32(dev: Int, src: ScopedPtr, dst: ScopedPtr, n: Int64): Int = i32ToInt(c_raw_cu_bf16_to_f32(intToI32(dev), src, dst, n))
 def c_cu_gemm_nt_bf16(dev: Int, m: Int, n: Int, k: Int, x: ScopedPtr, w: ScopedPtr, out: ScopedPtr): Int =
     i32ToInt(c_raw_cu_gemm_nt_bf16(intToI32(dev), intToI32(m), intToI32(n), intToI32(k), x, w, out))
 def c_cu_gemm_nn_bf16(dev: Int, m: Int, n: Int, k: Int, x: ScopedPtr, w: ScopedPtr, out: ScopedPtr): Int =
@@ -238,8 +240,8 @@ def c_cu_quantize_fp8_e4m3(dev: Int, src: ScopedPtr, dst: ScopedPtr, scaleDev: S
     i32ToInt(c_raw_cu_quantize_fp8_e4m3(intToI32(dev), src, dst, scaleDev, n))
 def c_cu_bf16_to_fp8_e4m3(dev: Int, src: ScopedPtr, dst: ScopedPtr, scaleDev: ScopedPtr, n: Int64): Int =
     i32ToInt(c_raw_cu_bf16_to_fp8_e4m3(intToI32(dev), src, dst, scaleDev, n))
-def c_cu_dequantize_fp8_e4m3(dev: Int, src: ScopedPtr, scaleDev: ScopedPtr, dst: ScopedPtr, n: Int64): Void =
-    c_raw_cu_dequantize_fp8_e4m3(intToI32(dev), src, scaleDev, dst, n)
+def c_cu_dequantize_fp8_e4m3(dev: Int, src: ScopedPtr, scaleDev: ScopedPtr, dst: ScopedPtr, n: Int64): Int =
+    i32ToInt(c_raw_cu_dequantize_fp8_e4m3(intToI32(dev), src, scaleDev, dst, n))
 def c_cu_gemm_nt_fp8(dev: Int, m: Int, n: Int, k: Int, x: ScopedPtr, w: ScopedPtr, wScaleDev: ScopedPtr, out: ScopedPtr): Int =
     i32ToInt(c_raw_cu_gemm_nt_fp8(intToI32(dev), intToI32(m), intToI32(n), intToI32(k), x, w, wScaleDev, out))
 
@@ -366,6 +368,8 @@ pub def cudaComputeCap(dev: Int): Int = c_cu_compute_cap(dev)
 pub def cudaBf16NativeSupported(dev: Int): Bool = c_cu_bf16_native_supported(dev) != 0
 /// Returns true if the CUDA device supports native FP8 (E4M3) Tensor Core GEMM (SM89+).
 pub def cudaFp8Supported(dev: Int): Bool = c_cu_fp8_supported(dev) != 0
+/// Returns true if the most recent `cudaGemmNTFp8` call on `dev` executed on the native cuBLASLt FP8 path (false if it fell back).
+pub def cudaFp8LastUsedNative(dev: Int): Bool = c_cu_fp8_last_used_native(dev) != 0
 
 /// Allocate a device buffer for `numel` BF16 elements (`numel * 2` bytes).
 pub def cudaAllocBf16(dev: Int, numel: Int): ForeignPtr =
@@ -374,14 +378,6 @@ pub def cudaAllocBf16(dev: Int, numel: Int): ForeignPtr =
 /// Allocate a device buffer for `numel` FP8 (E4M3) elements (`numel` bytes).
 pub def cudaAllocFp8(dev: Int, numel: Int): ForeignPtr =
     cudaAllocBuf(dev, intToI64(numel))
-
-/// Convert `n` FP32 elements on CUDA to BF16 (`uint16`) in-device.
-pub def cudaF32ToBf16(dev: Int, src: ForeignPtr, dstBf16: ForeignPtr, n: Int): Void =
-    c_cu_f32_to_bf16(dev, src, dstBf16, intToI64(n))
-
-/// Convert `n` BF16 (`uint16`) elements on CUDA to FP32 in-device.
-pub def cudaBf16ToF32(dev: Int, srcBf16: ForeignPtr, dst: ForeignPtr, n: Int): Void =
-    c_cu_bf16_to_f32(dev, srcBf16, dst, intToI64(n))
 
 def requireCudaOk(opName: String, ok: Int): Void =
     if (ok == 0) {
@@ -394,6 +390,14 @@ def requireCudaI32Dim(opName: String, dim: Int): Void =
         printLn("[tensor.cuda] FATAL: " + opName + " dimension out of 32-bit BLAS range");
         sys.proc.exit(1)
     } else ()
+
+/// Convert `n` FP32 elements on CUDA to BF16 (`uint16`) in-device.
+pub def cudaF32ToBf16(dev: Int, src: ForeignPtr, dstBf16: ForeignPtr, n: Int): Void =
+    requireCudaOk("cudaF32ToBf16", c_cu_f32_to_bf16(dev, src, dstBf16, intToI64(n)))
+
+/// Convert `n` BF16 (`uint16`) elements on CUDA to FP32 in-device.
+pub def cudaBf16ToF32(dev: Int, srcBf16: ForeignPtr, dst: ForeignPtr, n: Int): Void =
+    requireCudaOk("cudaBf16ToF32", c_cu_bf16_to_f32(dev, srcBf16, dst, intToI64(n)))
 
 /// Native BF16 Tensor Core GEMM: `out[m, n] = xF32[m, k] @ wBf16[n, k]^T` (FP32 output).
 pub def cudaGemmNTBf16(dev: Int, m: Int, n: Int, k: Int, xF32: ForeignPtr, wBf16: ForeignPtr, outF32: ForeignPtr): Void = {
@@ -421,7 +425,7 @@ pub def cudaBf16ToFp8E4M3(dev: Int, srcBf16: ForeignPtr, dstFp8: ForeignPtr, dst
 
 /// Dequantize `n` FP8 (E4M3) elements on CUDA using device float32 scale into FP32.
 pub def cudaDequantizeFp8E4M3(dev: Int, srcFp8: ForeignPtr, scaleDev: ForeignPtr, dstF32: ForeignPtr, n: Int): Void =
-    c_cu_dequantize_fp8_e4m3(dev, srcFp8, scaleDev, dstF32, intToI64(n))
+    requireCudaOk("cudaDequantizeFp8E4M3", c_cu_dequantize_fp8_e4m3(dev, srcFp8, scaleDev, dstF32, intToI64(n)))
 
 /// Native FP8 (E4M3) Tensor Core GEMM (`cublasLtMatmul`): `out[m, n] = xF32[m, k] @ wFp8[n, k]^T` (FP32 output).
 /// Automatically falls back to BF16/FP32 on GPUs with compute capability < 8.9 or unaligned shapes.

@@ -385,10 +385,46 @@ def lastDimOf(sh: List Int): Int = match sh {
     Cons(_, r) -> lastDimOf(r),
 }
 
-def leadingProdOf(sh: List Int): Int = match sh {
-    Nil -> 1,
-    Cons(_, Nil) -> 1,
-    Cons(d, r) -> d * leadingProdOf(r),
+def checkedLeadingProdI32(opName: String, sh: List Int): Int = {
+    // Pass 1: validate all leading dims are non-negative and detect zero before multiplying.
+    let cur = cellNew(sh);
+    let hasZero = cellNew(false);
+    while (match cellGet(cur) { Nil -> false, Cons(_, Nil) -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(d, r) -> {
+                if (d < 0) {
+                    printLn("[tensor.ops] FATAL: " + opName + " negative dimension in activation shape");
+                    sys.proc.exit(1)
+                } else if (d == 0) {
+                    cellSet(hasZero, true)
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    if (cellGet(hasZero)) 0
+    else {
+        let cur2 = cellNew(sh);
+        let acc = cellNew(intToI64(1));
+        while (match cellGet(cur2) { Nil -> false, Cons(_, Nil) -> false, _ -> true }) {
+            match cellGet(cur2) {
+                Cons(d, r) -> {
+                    let d64 = intToI64(d);
+                    let curAcc = cellGet(acc);
+                    if (curAcc > intToI64(2147483647) / d64) {
+                        printLn("[tensor.ops] FATAL: " + opName + " leading row count exceeds 32-bit BLAS range");
+                        sys.proc.exit(1)
+                    } else {
+                        cellSet(acc, curAcc * d64)
+                    };
+                    cellSet(cur2, r)
+                },
+                Nil -> (),
+            }
+        };
+        i64ToInt(cellGet(acc))
+    }
 }
 
 def validateLowpMatmulNT(opName: String, x: Tensor, wShape: List Int, wDev: Device): (Int, Int, Int, List Int) = {
@@ -411,13 +447,23 @@ def validateLowpMatmulNT(opName: String, x: Tensor, wShape: List Int, wDev: Devi
         printLn("[tensor.ops] FATAL: " + opName + " incompatible inner dimensions (x last dim=" + intToStr(xLast) + ", weight inDim=" + intToStr(inDim) + ")");
         sys.proc.exit(1)
     } else ();
-    let rows = leadingProdOf(x.shape);
-    if (rows < 0 || rows > 2147483647 || outDim > 2147483647 || inDim > 2147483647) {
-        printLn("[tensor.ops] FATAL: " + opName + " matrix dimensions out of 32-bit BLAS range");
+    if (outDim > 2147483647 || inDim > 2147483647) {
+        printLn("[tensor.ops] FATAL: " + opName + " weight dimensions out of 32-bit BLAS range");
+        sys.proc.exit(1)
+    } else ();
+    let rows = checkedLeadingProdI32(opName, x.shape);
+    if (rows > 0 && outDim > 0 && intToI64(rows) > intToI64(2305843009213693951) / intToI64(outDim)) {
+        printLn("[tensor.ops] FATAL: " + opName + " output byte size overflows Int64");
         sys.proc.exit(1)
     } else ();
     (rows, outDim, inDim, replaceLastDim(x.shape, outDim))
 }
+
+def validateLowpGrad(opName: String, g: Tensor, expectedShape: List Int, expectedDev: Device): Void =
+    if (g.device != expectedDev || !shapeEq(g.shape, expectedShape)) {
+        printLn("[tensor.ops] FATAL: " + opName + " backward gradient shape or device mismatch");
+        sys.proc.exit(1)
+    } else ()
 
 /// Matrix multiply `x @ w^T` using a read-only `Bf16Weight` (`[outDim, inDim]`).
 /// On CUDA SM80+, converts activations `x` to BF16 in a reusable scratch buffer and runs native
@@ -439,7 +485,9 @@ pub def matmulNTBf16(x: Tensor, w: Bf16Weight): Tensor = {
               };
     let xid = x.nodeId;
     let xShape = x.shape;
+    let wDev = w.device;
     customVjp([xid], out, (g: Tensor) -> {
+        validateLowpGrad("matmulNTBf16", g, outShape, wDev);
         let gx = if (outDim == 0) zerosOn(xShape, g.device)
                  else {
                      let go = allocTensorOn(xShape, g.device);
@@ -478,7 +526,9 @@ pub def matmulNTFp8(x: Tensor, w: Fp8Weight): Tensor = {
               };
     let xid = x.nodeId;
     let xShape = x.shape;
+    let wDev = w.device;
     customVjp([xid], out, (g: Tensor) -> {
+        validateLowpGrad("matmulNTFp8", g, outShape, wDev);
         let gx = if (outDim == 0) zerosOn(xShape, g.device)
                  else {
                      let go = allocTensorOn(xShape, g.device);
