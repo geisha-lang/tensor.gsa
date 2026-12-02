@@ -23,7 +23,7 @@ use tensor.tensor.{
     shapeProd, shapeEq, normalizeAxis, tryBroadcastShape, broadcastStrides, axpyInPlace
 }
 use tensor.ops.{
-    add, sub, mul, divT, scale, addScalar, silu, gelu, sigmoid, exp, log, square, clamp, softplus, reshape,
+    add, sub, mul, divT, scale, addScalar, silu, gelu, sigmoid, tanh, exp, log, square, clamp, softplus, reshape,
     rmsNorm, layerNorm, l2NormLast, softmax, logSumExpLast, rope, transpose2d,
     crossEntropy, crossEntropyIgnore, fusedLinearCrossEntropyChunked, mseLoss, matmul, matmulNT,
     matmulNTBf16, matmulNTFp8,
@@ -130,6 +130,44 @@ def testBroadcasting(): Result Void String = {
     // Division broadcast: [2, 3] / [2, 1]
     let d = x / sc;
     let _ = assertTrue("bcast_div_val", absF(getAt(d, 0) - 0.5) < 1.0e-5 && absF(getAt(d, 3) - 8.0) < 1.0e-5)?;
+
+    // 3D mid-axis broadcast `[B, M, H]` op `[B, 1, H]` + `[B, M, 1]` + `[H]` & reverse operand order
+    let x3 = fromList([2, 3, 2], [
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0,
+        -1.0, 0.5, 2.0, -2.0, 1.5, 3.0
+    ]);
+    let mid = fromList([2, 1, 2], [0.5, -0.5, 1.0, 2.0]);
+    let col3 = fromList([2, 3, 1], [1.0, 0.5, 2.0, -1.0, 1.0, 0.5]);
+    let bias3 = fromList([2], [0.25, -0.25]);
+    let midDiff = (x3 - mid) * col3 + bias3;
+    // (0,1,0): (3.0 - 0.5)*0.5 + 0.25 = 1.5; (1,2,1): (3.0 - 2.0)*0.5 - 0.25 = 0.25
+    let _ = assertTrue("bcast_3d_mid_val", absF(getAt(midDiff, 2) - 1.5) < 1.0e-5 && absF(getAt(midDiff, 11) - 0.25) < 1.0e-5)?;
+    // Symmetric reverse order: `[2, 1, 2] - [2, 3, 2]` and `[1] + [2, 3, 2]`
+    let rev3 = mid - x3;
+    let sc1 = fromList([1], [10.0]);
+    let revSc = sc1 + x3;
+    let _ = assertTrue("bcast_3d_rev", absF(getAt(rev3, 2) - (-2.5)) < 1.0e-5 && absF(getAt(revSc, 0) - 11.0) < 1.0e-5)?;
+
+    // 3D mid-axis + outer-inner backward gradcheck + sumAxis backward (axis 0, 1, 2)
+    let net3 = BcastNet { scaleRow: bias3, scaleCol: col3, bias: mid };
+    let loss3 = (m: BcastNet) -> {
+        let h = (x3 - m.bias) * m.scaleCol + m.scaleRow;
+        let s1 = sumAxis(h, 1, true);
+        let s2 = sumAxis(h, 2, false);
+        meanAll(square(s1)) + meanAll(square(s2))
+    };
+    let (_, g3) = valueAndGrad(net3, loss3);
+    let midP = fromList([2, 1, 2], [0.5 + eps, -0.5, 1.0, 2.0]);
+    let midM = fromList([2, 1, 2], [0.5 - eps, -0.5, 1.0, 2.0]);
+    let fdMid0 = (item(loss3(BcastNet { scaleRow: bias3, scaleCol: col3, bias: midP })) - item(loss3(BcastNet { scaleRow: bias3, scaleCol: col3, bias: midM }))) / (2.0 * eps);
+    let _ = assertTrue("bcast_3d_mid_grad", absF(getAt(g3.bias, 0) - fdMid0) < 2.0e-2)?;
+
+    // 4D general odometer broadcast fallback: `[2, 1, 3, 2] + [1, 2, 1, 2]` -> `[2, 2, 3, 2]`
+    let a4 = fromList([2, 1, 3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
+    let b4 = fromList([1, 2, 1, 2], [10.0, 20.0, 30.0, 40.0]);
+    let c4 = a4 + b4;
+    // (1, 1, 2, 1) -> idx ((1*2+1)*3+2)*2+1 = 23 -> a4[1,0,2,1]=12 + b4[0,1,0,1]=40 = 52
+    let _ = assertTrue("bcast_4d_odometer", shapeEq(c4.shape, [2, 2, 3, 2]) && absF(getAt(c4, 0) - 11.0) < 1.0e-5 && absF(getAt(c4, 23) - 52.0) < 1.0e-5)?;
     Ok(())
 }
 
@@ -754,9 +792,72 @@ def testLowPrecisionWeights(): Result Void String = {
     Ok(())
 }
 
+def testFastUnaryAccuracy(): Result Void String = {
+    let xs = [-20.0, -10.0, -3.5, -1.0, -0.1, 0.0, 0.1, 1.0, 3.5, 10.0, 20.0];
+    let n = listLen(xs);
+    let tx = fromList([n], xs);
+    let yExp = exp(tx);
+    let yTanh = tanh(tx);
+    let ySig = sigmoid(tx);
+    let ySilu = silu(tx);
+    let yGelu = gelu(tx);
+    let gc = 0.7978845608;
+    let gk = 0.044715;
+    let i = cellNew(0);
+    let ok = cellNew(true);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        let x = getAt(tx, idx);
+        let rExp = mathExp(x);
+        let eExp = absF(getAt(yExp, idx) - rExp) / (if (rExp > 1.0) rExp else 1.0);
+        let rTanh = mathTanh(x);
+        let eTanh = absF(getAt(yTanh, idx) - rTanh);
+        let rSig = 1.0 / (1.0 + mathExp(0.0 - x));
+        let eSig = absF(getAt(ySig, idx) - rSig);
+        let rSilu = x * rSig;
+        let eSilu = absF(getAt(ySilu, idx) - rSilu) / (if (absF(rSilu) > 1.0) absF(rSilu) else 1.0);
+        let rGelu = 0.5 * x * (1.0 + mathTanh(gc * (x + gk * x * x * x)));
+        let eGelu = absF(getAt(yGelu, idx) - rGelu) / (if (absF(rGelu) > 1.0) absF(rGelu) else 1.0);
+        if (eExp > 1.0e-5 || eTanh > 1.0e-5 || eSig > 1.0e-5 || eSilu > 1.0e-5 || eGelu > 1.0e-5) {
+            cellSet(ok, false)
+        } else ();
+        cellSet(i, idx + 1)
+    };
+    let _ = assertTrue("fast_unary_accuracy_wide_range", cellGet(ok))?;
+    // Finite-difference gradcheck for silu & gelu & tanh & sigmoid
+    let xg = fromList([5], [-2.5, -0.7, 0.0, 0.8, 2.3]);
+    let (_, gSilu) = valueAndGrad(xg, (t) -> sumAll(silu(t)));
+    let (_, gGelu) = valueAndGrad(xg, (t) -> sumAll(gelu(t)));
+    let (_, gTanh) = valueAndGrad(xg, (t) -> sumAll(tanh(t)));
+    let (_, gSig) = valueAndGrad(xg, (t) -> sumAll(sigmoid(t)));
+    let eps = 1.0e-3;
+    let gOk = cellNew(true);
+    let j = cellNew(0);
+    while (cellGet(j) < 5) {
+        let ji = cellGet(j);
+        let x0 = getAt(xg, ji);
+        let xp = fromList([1], [x0 + eps]);
+        let xm = fromList([1], [x0 - eps]);
+        let fdSilu = (item(silu(xp)) - item(silu(xm))) / (2.0 * eps);
+        let fdGelu = (item(gelu(xp)) - item(gelu(xm))) / (2.0 * eps);
+        let fdTanh = (item(tanh(xp)) - item(tanh(xm))) / (2.0 * eps);
+        let fdSig = (item(sigmoid(xp)) - item(sigmoid(xm))) / (2.0 * eps);
+        if (absF(getAt(gSilu, ji) - fdSilu) > 2.0e-3 ||
+            absF(getAt(gGelu, ji) - fdGelu) > 2.0e-3 ||
+            absF(getAt(gTanh, ji) - fdTanh) > 2.0e-3 ||
+            absF(getAt(gSig, ji) - fdSig) > 2.0e-3) {
+            cellSet(gOk, false)
+        } else ();
+        cellSet(j, ji + 1)
+    };
+    let _ = assertTrue("fast_unary_gradcheck", cellGet(gOk))?;
+    Ok(())
+}
+
 def runAll(): Result Void String = {
     let _ = testBroadcasting()?;
     let _ = testUniversalOps()?;
+    let _ = testFastUnaryAccuracy()?;
     let _ = testGradCheck()?;
     let trained = testTrainAdamW()?;
     let _ = testTrainMuon()?;
