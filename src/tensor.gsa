@@ -720,10 +720,46 @@ pub def toBf16Weight(w: Tensor): Bf16Weight = match w.device {
     },
 }
 
+def checkedNonNegShapeProd(opName: String, shape: List Int): Int64 = {
+    let cur = cellNew(shape);
+    let acc = cellNew(intToI64(1));
+    let hasZero = cellNew(false);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(d, r) -> {
+                if (d < 0) {
+                    printLn("[tensor] FATAL: " + opName + " negative dimension in shape");
+                    sys.proc.exit(1)
+                } else if (d == 0) {
+                    cellSet(hasZero, true)
+                } else {
+                    let d64 = intToI64(d);
+                    let curAcc = cellGet(acc);
+                    if (curAcc > intToI64(4611686018427387903) / d64) {
+                        printLn("[tensor] FATAL: " + opName + " shape element count overflow");
+                        sys.proc.exit(1)
+                    } else {
+                        cellSet(acc, curAcc * d64)
+                    }
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    if (cellGet(hasZero)) intToI64(0) else cellGet(acc)
+}
+
 /// Create a `Bf16Weight` directly from host raw `uint16` BF16 bytes (zero FP32 expansion on H2D).
-pub def bf16WeightFromRawBytes(rawHost: ForeignPtr, shape: List Int, dev: Device): Bf16Weight = {
-    let n = shapeProd(shape);
-    let nb = intToI64(n) * intToI64(2);
+/// Requires `rawBytesLen >= shapeProd(shape) * 2` to prevent out-of-bounds copies from truncated buffers.
+pub def bf16WeightFromRawBytes(rawHost: ForeignPtr, rawBytesLen: Int64, shape: List Int, dev: Device): Bf16Weight = {
+    let n64 = checkedNonNegShapeProd("bf16WeightFromRawBytes", shape);
+    let nb = n64 * intToI64(2);
+    if (rawBytesLen < nb) {
+        printLn("[tensor] FATAL: bf16WeightFromRawBytes source buffer shorter than shape requires");
+        sys.proc.exit(1)
+    } else ();
+    let n = i64ToInt(n64);
     match dev {
         Cuda(id) -> {
             let dst = cudaAllocBf16(id, n);

@@ -19,7 +19,7 @@ use tensor.cuda.{cudaDeviceCount, cudaComputeCap, cudaBf16NativeSupported, cudaF
 use tensor.tensor.{
     Tensor, Bf16Weight, Fp8Weight, toBf16Weight, bf16WeightFromRawBytes, bf16WeightToTensor,
     toFp8Weight, bf16ToFp8Weight, fp8WeightToTensor, fp8WeightScale,
-    fromList, fromI32List, fromI32ListOn, randnOn, zeros, ones, toDevice, getAt, item,
+    fromList, fromI32List, fromI32ListOn, randnOn, zeros, zerosOn, ones, toDevice, getAt, item,
     shapeProd, shapeEq, normalizeAxis, tryBroadcastShape, broadcastStrides, axpyInPlace
 }
 use tensor.ops.{
@@ -623,12 +623,33 @@ def testLowPrecisionWeights(): Result Void String = {
     let refNorm = l2NormFloat(refCpu);
 
     let wBf16 = toBf16Weight(wCpu);
-    let wBf16Raw = bf16WeightFromRawBytes(wBf16.buf, wCpu.shape, Cpu);
+    let wBf16Raw = bf16WeightFromRawBytes(wBf16.buf, intToI64(wCpu.numel) * intToI64(2), wCpu.shape, Cpu);
     let yBf16 = matmulNTBf16(xCpu, wBf16);
     let yBf16Raw = matmulNTBf16(xCpu, wBf16Raw);
     let _ = assertTrue("cpu_bf16_shape", shapeEq(yBf16.shape, [2, 8, 48]))?;
     let _ = assertTrue("cpu_bf16_rel_err", l2NormFloat(yBf16 - refCpu) / refNorm < 2.0e-2)?;
     let _ = assertTrue("cpu_bf16_raw_exact", l2NormFloat(yBf16 - yBf16Raw) < 1.0e-6)?;
+
+    // FP8 E4M3 ties-to-even (RNE) midpoint, Inf isolation, tiny tensor scaling, and zero-dim boundary checks
+    let tTie = fromList([3], [448.0, 1.0625, 1.1875]);
+    let dTie = fp8WeightToTensor(toFp8Weight(tTie));
+    let _ = assertTrue("cpu_fp8_rne_ties_to_even", absF(getAt(dTie, 1) - 1.0) < 1.0e-6 && absF(getAt(dTie, 2) - 1.25) < 1.0e-6)?;
+
+    let tInf = fromList([3], [1.0 / 0.0, 2.0, -4.0]);
+    let wInf = toFp8Weight(tInf);
+    let dInf = fp8WeightToTensor(wInf);
+    let _ = assertTrue("cpu_fp8_inf_does_not_poison_finite", absF(fp8WeightScale(wInf) - 4.0 / 448.0) < 1.0e-5 && absF(getAt(dInf, 1) - 2.0) < 0.2 && absF(getAt(dInf, 2) + 4.0) < 0.2)?;
+
+    let tTiny = fromList([2], [1.0e-15, -2.0e-15]);
+    let dTiny = fp8WeightToTensor(toFp8Weight(tTiny));
+    let _ = assertTrue("cpu_fp8_tiny_nonzero_preserved", absF(getAt(dTiny, 1) + 2.0e-15) < 5.0e-16)?;
+
+    let wZeroOut = toBf16Weight(zeros([0, 4]));
+    let wZeroOutFp8 = toFp8Weight(zeros([0, 4]));
+    let _ = assertTrue("cpu_fp8_empty_scale_one", absF(fp8WeightScale(wZeroOutFp8) - 1.0) < 1.0e-6)?;
+    let xSmall = fromList([2, 4], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    let (_, gxZeroOut) = valueAndGrad(xSmall, (t) -> sumAll(matmulNTBf16(t, wZeroOut)));
+    let _ = assertTrue("cpu_bf16_zero_out_bwd_zero", l2NormFloat(gxZeroOut) < 1.0e-6)?;
 
     let wFp8 = toFp8Weight(wCpu);
     let wFp8FromBf16 = bf16ToFp8Weight(wBf16);
@@ -672,7 +693,7 @@ def testLowPrecisionWeights(): Result Void String = {
         let xAlCu = toDevice(xAlCpu, Cuda(0));
         let wAlCu = toDevice(wAlCpu, Cuda(0));
         let wAlBf16 = toBf16Weight(wAlCu);
-        let wAlBf16Raw = bf16WeightFromRawBytes(toBf16Weight(wAlCpu).buf, wAlCpu.shape, Cuda(0));
+        let wAlBf16Raw = bf16WeightFromRawBytes(toBf16Weight(wAlCpu).buf, intToI64(wAlCpu.numel) * intToI64(2), wAlCpu.shape, Cuda(0));
         let yAlBf16 = toDevice(matmulNTBf16(xAlCu, wAlBf16), Cpu);
         let yAlBf16Raw = toDevice(matmulNTBf16(xAlCu, wAlBf16Raw), Cpu);
         let _ = assertTrue("cuda_bf16_aligned_rel_err", l2NormFloat(yAlBf16 - refAl) / refAlNorm < 2.0e-2)?;
@@ -705,10 +726,15 @@ def testLowPrecisionWeights(): Result Void String = {
         let _ = assertTrue("cuda_bf16_unaligned_rel_err", l2NormFloat(yUnBf16 - refUn) / refUnNorm < 2.0e-2)?;
         let _ = assertTrue("cuda_fp8_unaligned_rel_err", l2NormFloat(yUnFp8 - refUn) / refUnNorm < 1.0e-1)?;
 
-        // Backward wrt x through frozen BF16 weight on CUDA (verifies gs_cu_gemm_nn_bf16)
+        // Backward wrt x through frozen BF16 & FP8 weights on CUDA
         let (_, gxAlRef) = valueAndGrad(xAlCpu, (t) -> meanAll(square(matmulNT(t, wAlCpu))));
         let (_, gxAlCu) = valueAndGrad(xAlCu, (t) -> meanAll(square(matmulNTBf16(t, wAlBf16))));
+        let (_, gxAlFp8Cu) = valueAndGrad(xAlCu, (t) -> meanAll(square(matmulNTFp8(t, wAlFp8))));
         let _ = assertTrue("cuda_bf16_bwd_x", l2NormFloat(toDevice(gxAlCu, Cpu) - gxAlRef) / l2NormFloat(gxAlRef) < 2.0e-2)?;
+        let _ = assertTrue("cuda_fp8_bwd_x", l2NormFloat(toDevice(gxAlFp8Cu, Cpu) - gxAlRef) / l2NormFloat(gxAlRef) < 1.0e-1)?;
+        // Empty FP8 weight scale initialized to 1.0 on CUDA
+        let wEmptyFp8Cu = toFp8Weight(zerosOn([0, 4], Cuda(0)));
+        let _ = assertTrue("cuda_fp8_empty_scale_one", absF(fp8WeightScale(wEmptyFp8Cu) - 1.0) < 1.0e-6)?;
         ()
     } else ();
     Ok(())

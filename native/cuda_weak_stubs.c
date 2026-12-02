@@ -82,9 +82,9 @@ WEAK int32_t gs_cu_bf16_native_supported(int32_t d) { (void)d; return 0; }
 WEAK int32_t gs_cu_fp8_supported(int32_t d) { (void)d; return 0; }
 WEAK void gs_cu_f32_to_bf16(int32_t d, const float *src, void *dst, int64_t n) { (void)d;(void)src;(void)dst;(void)n; }
 WEAK void gs_cu_bf16_to_f32(int32_t d, const void *src, float *dst, int64_t n) { (void)d;(void)src;(void)dst;(void)n; }
-WEAK void gs_cu_gemm_nt_bf16(int32_t d, int32_t M, int32_t N, int32_t K, const float *x, const void *w, float *out) { (void)d;(void)M;(void)N;(void)K;(void)x;(void)w;(void)out; }
-WEAK void gs_cu_gemm_nn_bf16(int32_t d, int32_t M, int32_t N, int32_t K, const float *x, const void *w, float *out) { (void)d;(void)M;(void)N;(void)K;(void)x;(void)w;(void)out; }
-WEAK void gs_cu_quantize_fp8_e4m3(int32_t d, const float *src, void *dst, float *scale_dev, int64_t n) { (void)d;(void)src;(void)dst;(void)scale_dev;(void)n; }
-WEAK void gs_cu_bf16_to_fp8_e4m3(int32_t d, const void *src, void *dst, float *scale_dev, int64_t n) { (void)d;(void)src;(void)dst;(void)scale_dev;(void)n; }
+WEAK int32_t gs_cu_gemm_nt_bf16(int32_t d, int32_t M, int32_t N, int32_t K, const float *x, const void *w, float *out) { (void)d;(void)M;(void)N;(void)K;(void)x;(void)w;(void)out; return 0; }
+WEAK int32_t gs_cu_gemm_nn_bf16(int32_t d, int32_t M, int32_t N, int32_t K, const float *x, const void *w, float *out) { (void)d;(void)M;(void)N;(void)K;(void)x;(void)w;(void)out; return 0; }
+WEAK int32_t gs_cu_quantize_fp8_e4m3(int32_t d, const float *src, void *dst, float *scale_dev, int64_t n) { (void)d;(void)src;(void)dst;(void)scale_dev;(void)n; return 0; }
+WEAK int32_t gs_cu_bf16_to_fp8_e4m3(int32_t d, const void *src, void *dst, float *scale_dev, int64_t n) { (void)d;(void)src;(void)dst;(void)scale_dev;(void)n; return 0; }
 WEAK void gs_cu_dequantize_fp8_e4m3(int32_t d, const void *src, const float *scale_dev, float *dst, int64_t n) { (void)d;(void)src;(void)scale_dev;(void)dst;(void)n; }
-WEAK void gs_cu_gemm_nt_fp8(int32_t d, int32_t M, int32_t N, int32_t K, const float *x, const void *w, const float *w_scale_dev, float *out) { (void)d;(void)M;(void)N;(void)K;(void)x;(void)w;(void)w_scale_dev;(void)out; }
+WEAK int32_t gs_cu_gemm_nt_fp8(int32_t d, int32_t M, int32_t N, int32_t K, const float *x, const void *w, const float *w_scale_dev, float *out) { (void)d;(void)M;(void)N;(void)K;(void)x;(void)w;(void)w_scale_dev;(void)out; return 0; }
