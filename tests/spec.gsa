@@ -1129,6 +1129,55 @@ def testRound2AstraRegressions(): Result Void String = {
         }
     );
     let _ = assertTrue("checkpoint_inplace_scalar_read_detected", match ckScalarCap { Err(_) -> true, Ok(_) -> false })?;
+
+    // 8. Round 3 Astra probes:
+    // (a) Data-dependent shape read inside `jit2`: lenT=[2], dataT=[2,3] -> materialize real 2.0 & [2,3] -> sum = 5.0
+    let dynLenRes = jit2(fromList([1], [2.0]), fromList([2], [2.0, 3.0]), (lenT, dataT) -> {
+        let k = floatToInt(item(lenT));
+        sumAll(fromImmArray([k], toImmArray(dataT)))
+    });
+    let _ = assertTrue("jit2_data_dependent_item_materialize", absF(item(dynLenRes) - 5.0) < 1.0e-5)?;
+    let dynComputedRes = jit2(fromList([1], [1.0]), fromList([2], [2.0, 3.0]), (lenT, dataT) -> {
+        let k = floatToInt(item(addScalar(lenT, 1.0)));
+        sumAll(fromImmArray([k], toImmArray(square(dataT))))
+    });
+    let _ = assertTrue("jit2_computed_dag_materialize", absF(item(dynComputedRes) - 13.0) < 1.0e-5)?;
+
+    // (b) `checkpoint` closure using `detach(w)` detects in-place mutation of `w`
+    let ckDetachCap = tryValueAndGrad(
+        OpsNet { x: fromList([1], [3.0]), w: fromList([1], [5.0]), b: fromList([1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> mul(u, detach(m.w)));
+            axpyInPlace(1.0, m.w, m.w);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_inplace_detached_w_detected", match ckDetachCap { Err(_) -> true, Ok(_) -> false })?;
+
+    // (c) `checkpoint` closure using `matmulNTBf16(u, toBf16Weight(w))` detects in-place mutation of `w`
+    let ckBf16Cap = tryValueAndGrad(
+        OpsNet { x: fromList([1, 1], [3.0]), w: fromList([1, 1], [5.0]), b: fromList([1, 1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> matmulNTBf16(u, toBf16Weight(m.w)));
+            axpyInPlace(1.0, m.w, m.w);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_inplace_bf16_w_detected", match ckBf16Cap { Err(_) -> true, Ok(_) -> false })?;
+
+    // (d) `checkpoint` closure with `detach(w)` + unused `b` mutated still succeeds with dx=5, dw=0
+    let ckDetachOk = tryValueAndGrad(
+        OpsNet { x: fromList([1], [3.0]), w: fromList([1], [5.0]), b: fromList([1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> mul(u, detach(m.w)));
+            axpyInPlace(1.0, ones([1]), m.b);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_detached_w_unused_b_ok", match ckDetachOk {
+        Ok((_, g)) -> absF(item(g.x) - 5.0) < 1.0e-5 && absF(item(g.w)) < 1.0e-5,
+        Err(_) -> false,
+    })?;
     Ok(())
 }
 

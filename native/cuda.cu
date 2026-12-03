@@ -17,6 +17,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #define GS_BOP_ADD 0
@@ -42,17 +43,24 @@ static cublasHandle_t g_cublas[16] = {NULL};
 static int32_t g_cuda_bf16_gemm = 0;
 static int32_t g_pool_inited[16] = {0};
 
-static inline int32_t clamp_dev_slot(int32_t dev_id) {
-    return (dev_id >= 0 && dev_id < 16) ? dev_id : 0;
+static inline int32_t valid_dev_slot(int32_t dev_id) {
+    return (dev_id >= 0 && dev_id < 16) ? dev_id : -1;
+}
+
+static void cuda_fatal(const char *op, int32_t dev_id, cudaError_t err) {
+    fprintf(stderr, "[tensor.cuda] FATAL: %s failed on device %d (%s)\n",
+            op, dev_id, cudaGetErrorString(err));
+    exit(1);
 }
 
 static void ensure_mempool(int32_t dev_id) {
-    if (dev_id < 0 || dev_id >= 16) return;
+    int32_t slot = valid_dev_slot(dev_id);
+    if (slot < 0) return;
     pthread_mutex_lock(&g_cublas_init_mutex);
-    if (!g_pool_inited[dev_id]) {
-        g_pool_inited[dev_id] = 1;
+    if (!g_pool_inited[slot]) {
+        g_pool_inited[slot] = 1;
         cudaMemPool_t pool = NULL;
-        if (cudaDeviceGetDefaultMemPool(&pool, dev_id) == cudaSuccess && pool != NULL) {
+        if (cudaDeviceGetDefaultMemPool(&pool, slot) == cudaSuccess && pool != NULL) {
             uint64_t threshold = UINT64_MAX;
             cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
         }
@@ -61,8 +69,9 @@ static void ensure_mempool(int32_t dev_id) {
 }
 
 static cublasHandle_t get_cublas(int32_t dev_id) {
-    int32_t slot = clamp_dev_slot(dev_id);
-    cudaSetDevice(slot);
+    int32_t slot = valid_dev_slot(dev_id);
+    if (slot < 0) return NULL;
+    if (cudaSetDevice(slot) != cudaSuccess) return NULL;
     pthread_mutex_lock(&g_cublas_init_mutex);
     if (!g_cublas[slot]) {
         cublasCreate(&g_cublas[slot]);
@@ -94,7 +103,8 @@ extern "C" {
 
 int32_t gs_cu_device_count(void) {
     int c = 0;
-    return cudaGetDeviceCount(&c) == cudaSuccess ? (int32_t)c : 0;
+    if (cudaGetDeviceCount(&c) != cudaSuccess || c <= 0) return 0;
+    return c > 16 ? 16 : (int32_t)c;
 }
 
 void gs_cu_set_bf16(int32_t enabled) {
@@ -106,13 +116,20 @@ void *gs_cu_free_fn(void) {
 }
 
 void *gs_cu_alloc(int32_t dev_id, int64_t nbytes) {
-    cudaSetDevice(dev_id);
-    ensure_mempool(dev_id);
+    int32_t slot = valid_dev_slot(dev_id);
+    if (slot < 0) {
+        fprintf(stderr, "[tensor.cuda] FATAL: invalid CUDA device id %d (supported range 0..15)\n", dev_id);
+        exit(1);
+    }
+    cudaError_t set_err = cudaSetDevice(slot);
+    if (set_err != cudaSuccess) cuda_fatal("cudaSetDevice", slot, set_err);
+    ensure_mempool(slot);
     void *p = NULL;
     size_t sz = nbytes > 0 ? (size_t)nbytes : 64;
     if (cudaMallocAsync(&p, sz, 0) != cudaSuccess) {
         (void)cudaGetLastError();
-        if (cudaMalloc(&p, sz) != cudaSuccess) return NULL;
+        cudaError_t alloc_err = cudaMalloc(&p, sz);
+        if (alloc_err != cudaSuccess) cuda_fatal("cudaMalloc", slot, alloc_err);
     }
     return p;
 }
@@ -125,8 +142,15 @@ void gs_cu_zero(int32_t dev_id, void *ptr, int64_t nbytes) {
 void gs_cu_free(void *ptr) { cu_free_impl(ptr); }
 
 void gs_cu_sync(int32_t dev_id) {
-    cudaSetDevice(dev_id);
-    cudaDeviceSynchronize();
+    int32_t slot = valid_dev_slot(dev_id);
+    if (slot < 0) {
+        fprintf(stderr, "[tensor.cuda] FATAL: invalid CUDA device id %d in cudaSync\n", dev_id);
+        exit(1);
+    }
+    cudaError_t set_err = cudaSetDevice(slot);
+    if (set_err != cudaSuccess) cuda_fatal("cudaSetDevice", slot, set_err);
+    cudaError_t sync_err = cudaDeviceSynchronize();
+    if (sync_err != cudaSuccess) cuda_fatal("cudaDeviceSynchronize", slot, sync_err);
 }
 
 void gs_cu_h2d(int32_t d, void *dst, const void *src, int64_t n) {
@@ -879,36 +903,49 @@ static float *g_reduce_buf[16] = {NULL};
 static int32_t *g_valid_buf[16] = {NULL};
 
 static int32_t ensure_scratch(int32_t d) {
-    int32_t slot = clamp_dev_slot(d);
-    cudaSetDevice(slot);
-    if (!g_reduce_buf[slot]) cudaMalloc(&g_reduce_buf[slot], sizeof(float));
-    if (!g_valid_buf[slot]) cudaMalloc(&g_valid_buf[slot], sizeof(int32_t));
+    int32_t slot = valid_dev_slot(d);
+    if (slot < 0) {
+        fprintf(stderr, "[tensor.cuda] FATAL: invalid CUDA device id %d in ensure_scratch\n", d);
+        exit(1);
+    }
+    cudaError_t set_err = cudaSetDevice(slot);
+    if (set_err != cudaSuccess) cuda_fatal("cudaSetDevice", slot, set_err);
+    if (!g_reduce_buf[slot]) {
+        cudaError_t err = cudaMalloc(&g_reduce_buf[slot], sizeof(float));
+        if (err != cudaSuccess || !g_reduce_buf[slot]) cuda_fatal("cudaMalloc(reduce_buf)", slot, err);
+    }
+    if (!g_valid_buf[slot]) {
+        cudaError_t err = cudaMalloc(&g_valid_buf[slot], sizeof(int32_t));
+        if (err != cudaSuccess || !g_valid_buf[slot]) cuda_fatal("cudaMalloc(valid_buf)", slot, err);
+    }
     return slot;
 }
 
 double gs_cu_sum_all(int32_t d, const float *x, int64_t n) {
     if (n <= 0) return 0.0;
     int32_t slot = ensure_scratch(d);
-    if (!g_reduce_buf[slot]) return 0.0;
-    cudaMemsetAsync(g_reduce_buf[slot], 0, sizeof(float), 0);
+    cudaError_t err = cudaMemsetAsync(g_reduce_buf[slot], 0, sizeof(float), 0);
+    if (err != cudaSuccess) cuda_fatal("cudaMemsetAsync(sum_all)", slot, err);
     int blocks = (int)((n + 255) / 256);
     if (blocks > 1024) blocks = 1024;
     k_reduce_sum_all<<<blocks, 256>>>(x, g_reduce_buf[slot], n, 0);
     float res = 0.0f;
-    cudaMemcpy(&res, g_reduce_buf[slot], sizeof(float), cudaMemcpyDeviceToHost);
+    err = cudaMemcpy(&res, g_reduce_buf[slot], sizeof(float), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) cuda_fatal("cudaMemcpy(sum_all)", slot, err);
     return (double)res;
 }
 
 double gs_cu_sum_sq(int32_t d, const float *x, int64_t n) {
     if (n <= 0) return 0.0;
     int32_t slot = ensure_scratch(d);
-    if (!g_reduce_buf[slot]) return 0.0;
-    cudaMemsetAsync(g_reduce_buf[slot], 0, sizeof(float), 0);
+    cudaError_t err = cudaMemsetAsync(g_reduce_buf[slot], 0, sizeof(float), 0);
+    if (err != cudaSuccess) cuda_fatal("cudaMemsetAsync(sum_sq)", slot, err);
     int blocks = (int)((n + 255) / 256);
     if (blocks > 1024) blocks = 1024;
     k_reduce_sum_all<<<blocks, 256>>>(x, g_reduce_buf[slot], n, 1);
     float res = 0.0f;
-    cudaMemcpy(&res, g_reduce_buf[slot], sizeof(float), cudaMemcpyDeviceToHost);
+    err = cudaMemcpy(&res, g_reduce_buf[slot], sizeof(float), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) cuda_fatal("cudaMemcpy(sum_sq)", slot, err);
     return (double)res;
 }
 
@@ -963,17 +1000,17 @@ double gs_cu_ce_f(int32_t d, const float *logits, const int32_t *targets, float 
         return 0.0;
     }
     int32_t slot = ensure_scratch(d);
-    if (!g_reduce_buf[slot] || !g_valid_buf[slot]) {
-        if (valid_out) *valid_out = 0;
-        return 0.0;
-    }
-    cudaMemsetAsync(g_reduce_buf[slot], 0, sizeof(float), 0);
-    cudaMemsetAsync(g_valid_buf[slot], 0, sizeof(int32_t), 0);
+    cudaError_t err = cudaMemsetAsync(g_reduce_buf[slot], 0, sizeof(float), 0);
+    if (err != cudaSuccess) cuda_fatal("cudaMemsetAsync(ce_loss)", slot, err);
+    err = cudaMemsetAsync(g_valid_buf[slot], 0, sizeof(int32_t), 0);
+    if (err != cudaSuccess) cuda_fatal("cudaMemsetAsync(ce_valid)", slot, err);
     k_ce_fused_fwd<<<rows, 256>>>(logits, targets, lse_out, g_reduce_buf[slot], g_valid_buf[slot], rows, vocab, ignore_idx);
     float loss_sum = 0.0f;
     int32_t valid = 0;
-    cudaMemcpy(&loss_sum, g_reduce_buf[slot], sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(&valid, g_valid_buf[slot], sizeof(int32_t), cudaMemcpyDeviceToHost);
+    err = cudaMemcpy(&loss_sum, g_reduce_buf[slot], sizeof(float), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) cuda_fatal("cudaMemcpy(ce_loss)", slot, err);
+    err = cudaMemcpy(&valid, g_valid_buf[slot], sizeof(int32_t), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) cuda_fatal("cudaMemcpy(ce_valid)", slot, err);
     if (valid_out) *valid_out = valid;
     return valid > 0 ? (double)loss_sum / (double)valid : 0.0;
 }
@@ -1099,8 +1136,13 @@ void gs_cu_adamw_batch_run(
     int32_t count = g_adamw_count;
     g_adamw_count = 0;
     if (count <= 0) return;
-    int32_t slot = clamp_dev_slot(d);
-    cudaSetDevice(slot);
+    int32_t slot = valid_dev_slot(d);
+    if (slot < 0) {
+        fprintf(stderr, "[tensor.cuda] FATAL: invalid CUDA device id %d in adamw_batch_run\n", d);
+        exit(1);
+    }
+    cudaError_t set_err = cudaSetDevice(slot);
+    if (set_err != cudaSuccess) cuda_fatal("cudaSetDevice", slot, set_err);
     if (count == 1) {
         AdamwItem *it = &g_adamw_items[0];
         k_adamw<<<grid1d(it->n), 256>>>(it->p, it->g, it->m, it->v, it->po, it->mo, it->vo, it->n, lr, b1, b2, eps, wd, bc1, bc2);
@@ -1338,8 +1380,9 @@ void gs_cu_jit_launch_push_sc(float v) {
 
 int32_t gs_cu_jit_launch_run(int32_t dev_id, void *fn, void *out_ptr, int32_t n) {
     if (!fn || n <= 0 || !p_cuLaunch) return 0;
-    int32_t slot = clamp_dev_slot(dev_id);
-    cudaSetDevice(slot);
+    int32_t slot = valid_dev_slot(dev_id);
+    if (slot < 0) return 0;
+    if (cudaSetDevice(slot) != cudaSuccess) return 0;
     int32_t sc_cnt = g_jit_n_sc > 0 ? g_jit_n_sc : 1;
     if (sc_cnt > g_jit_sc_cap[slot]) {
         if (g_jit_sc_dev[slot]) cudaFree(g_jit_sc_dev[slot]);
@@ -1477,10 +1520,6 @@ static void *g_dequant_f32_scratch[16] = {NULL};
 static size_t g_dequant_f32_cap[16] = {0};
 static uint32_t *g_fp8_meta_buf[16] = {NULL}; // [0]: amax_u32, [1]: scale_x_f32
 static int32_t g_fp8_last_used_native[16] = {0};
-
-static int32_t valid_dev_slot(int32_t dev_id) {
-    return (dev_id >= 0 && dev_id < 16) ? dev_id : -1;
-}
 
 static int32_t set_dev_checked(int32_t slot) {
     return (slot >= 0 && slot < 16 && cudaSetDevice(slot) == cudaSuccess) ? 1 : 0;

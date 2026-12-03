@@ -274,6 +274,10 @@ pub def cudaDeviceCount(): Int = c_cu_device_count()
 pub def setCudaBf16(enabled: Bool): Void = withCudaLock(() -> c_cu_set_bf16(if (enabled) 1 else 0))
 
 pub def cudaAllocBuf(dev: Int, nbytes: Int64): ForeignPtr = {
+    if (dev < 0 || dev >= 16) {
+        printLn("[tensor.cuda] FATAL: CUDA device id out of supported range [0, 15]");
+        sys.proc.exit(1)
+    } else ();
     let nb = if (nbytes > intToI64(0)) nbytes else intToI64(4);
     let ptr = withCudaLock(() -> c_cu_alloc(dev, nb));
     foreignPtrNew(ptr, c_cu_free_fn(), nb)
