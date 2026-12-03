@@ -11,7 +11,7 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet}
-use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapClear}
 use std.sync.{MVar, mvarNew, mvarTake, mvarPut}
 use std.actor.{Actor, actorSpawn, actorAsk}
 use sys.ffi.{dlSymDefault, ptrFromInt}
@@ -218,6 +218,9 @@ data MetalCtx {
     library: Ptr,
     objcReleaseFn: Option Ptr,
     pipelines: Map String Ptr,
+    builtinOwned: Vec Ptr,
+    jitPipelines: Map String Ptr,
+    jitOwned: Vec Ptr,
     pendingCmd: Cell (Option Ptr),
     lastCommitted: Cell (Option Ptr),
     tempRelease: Vec Ptr,
@@ -279,6 +282,9 @@ def getMetalCtxIn(st: MetalActorState): Option MetalCtx =
                     library: lib,
                     objcReleaseFn: relFn,
                     pipelines: mapNew(),
+                    builtinOwned: vecNew(),
+                    jitPipelines: mapNew(),
+                    jitOwned: vecNew(),
                     pendingCmd: cellNew(None),
                     lastCommitted: cellNew(None),
                     tempRelease: vecNew(),
@@ -369,19 +375,53 @@ pub def metalRawQueue(): Option Ptr = {
     }
 }
 
+def releasePtrVec(v: Vec Ptr): Void = {
+    let i = cellNew(0);
+    let n = vecLen(v);
+    while (cellGet(i) < n) {
+        match vecGet(v, cellGet(i)) {
+            Some(obj) -> msg0_v(obj, c_sel("release")),
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    vecClear(v)
+}
+
+def clearMetalJitCacheCtx(ctx: MetalCtx): Void = {
+    metalSyncCtx(ctx);
+    releasePtrVec(ctx.jitOwned);
+    mapClear(ctx.jitPipelines)
+}
+
+def destroyMetalCtx(ctx: MetalCtx): Void = {
+    let pool = c_pool_push();
+    metalSyncCtx(ctx);
+    releasePtrVec(ctx.jitOwned);
+    mapClear(ctx.jitPipelines);
+    releasePtrVec(ctx.builtinOwned);
+    mapClear(ctx.pipelines);
+    msg0_v(ctx.library, c_sel("release"));
+    msg0_v(ctx.queue, c_sel("release"));
+    msg0_v(ctx.device, c_sel("release"));
+    c_pool_pop(pool)
+}
+
 pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void = {
     let devAddr = ptrToInt(dev);
     let qAddr = ptrToInt(queue);
     actorAsk(getMetalActor(), (st: MetalActorState) -> {
-        match getMetalCtxIn(st) {
-            Some(oldCtx) -> metalSyncCtx(oldCtx),
-            None -> (),
-        };
         match (ptrFromInt(devAddr), ptrFromInt(qAddr)) {
             (Some(d), Some(q)) -> {
                 let pool = c_pool_push();
+                // Retain new device/queue BEFORE releasing oldCtx so re-adopting
+                // the same device or queue cannot drop its refcount to zero.
                 let _ = msg0(d, c_sel("retain"));
                 let _ = msg0(q, c_sel("retain"));
+                match cellGet(st.ctx) {
+                    Some(oldCtx) -> destroyMetalCtx(oldCtx),
+                    None -> (),
+                };
                 let srcNs = nsString(mslSource());
                 let lib = msg3_poo(d, c_sel("newLibraryWithSource:options:error:"), srcNs, None, None);
                 let relFn = dlSymDefault("objc_release");
@@ -391,6 +431,9 @@ pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void = {
                     library: lib,
                     objcReleaseFn: relFn,
                     pipelines: mapNew(),
+                    builtinOwned: vecNew(),
+                    jitPipelines: mapNew(),
+                    jitOwned: vecNew(),
                     pendingCmd: cellNew(None),
                     lastCommitted: cellNew(None),
                     tempRelease: vecNew(),
@@ -400,7 +443,13 @@ pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void = {
                 cellSet(st.ctx, Some(ctx));
                 c_pool_pop(pool)
             },
-            _ -> (),
+            _ -> {
+                match cellGet(st.ctx) {
+                    Some(oldCtx) -> destroyMetalCtx(oldCtx),
+                    None -> (),
+                };
+                cellSet(st.ctx, None)
+            },
         }
     })
 }
@@ -427,6 +476,7 @@ def getPipeline(ctx: MetalCtx, name: String): Ptr =
             let pso = msg2_po(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
             msg0_v(fnObj, c_sel("release"));
             mapInsert(ctx.pipelines, name, pso);
+            vecPush(ctx.builtinOwned, pso);
             c_pool_pop(pool);
             pso
         },
@@ -776,45 +826,76 @@ pub def metalUnary3(kname: String, aGpu: Option ForeignPtr, bGpu: Option Foreign
     })
 }
 
-pub def metalCompileCustomKernel(src: String, fnName: String): Option Ptr = {
-    let addrOpt = actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
-        None -> None,
-        Some(ctx) -> {
-            let pool = c_pool_push();
-            let srcNs = nsString(src);
-            match msg3_poo_opt(ctx.device, c_sel("newLibraryWithSource:options:error:"), srcNs, None, None) {
-                None -> {
-                    c_pool_pop(pool);
-                    None
-                },
-                Some(lib) -> {
-                    let fnObj = msg1_p(lib, c_sel("newFunctionWithName:"), nsString(fnName));
-                    let pso = msg2_po_opt(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
-                    msg0_v(fnObj, c_sel("release"));
-                    msg0_v(lib, c_sel("release"));
-                    c_pool_pop(pool);
-                    match pso {
-                        Some(p) -> Some(ptrToInt(p)),
-                        None -> None,
-                    }
-                },
-            }
+def compileCustomKernelCtx(ctx: MetalCtx, src: String, fnName: String): Option Ptr = {
+    let pool = c_pool_push();
+    let srcNs = nsString(src);
+    match msg3_poo_opt(ctx.device, c_sel("newLibraryWithSource:options:error:"), srcNs, None, None) {
+        None -> {
+            c_pool_pop(pool);
+            None
         },
-    });
-    match addrOpt {
-        Some(addr) -> ptrFromInt(addr),
-        None -> None,
+        Some(lib) -> {
+            let fnObj = msg1_p(lib, c_sel("newFunctionWithName:"), nsString(fnName));
+            let pso = msg2_po_opt(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
+            msg0_v(fnObj, c_sel("release"));
+            msg0_v(lib, c_sel("release"));
+            c_pool_pop(pool);
+            pso
+        },
     }
 }
 
-pub def metalDispatchJit(
-    pso: Ptr,
+def encodeJitDispatchCtx(
+    ctx: MetalCtx, psoPtr: Ptr,
+    inAddrs: ImmArray Int64, nIn: Int,
+    outAddr: Int64, scArr: ImmArray Float32, nSc: Int, n: Int
+): Void = {
+    let pool = c_pool_push();
+    let cb = ensureCmdBuf(ctx);
+    let enc = msg0(cb, c_sel("computeCommandEncoder"));
+    msg1_v_p(enc, c_sel("setComputePipelineState:"), psoPtr);
+    let selBuf = c_sel("setBuffer:offset:atIndex:");
+    let selBytes = c_sel("setBytes:length:atIndex:");
+    let i = cellNew(0);
+    while (cellGet(i) < nIn) {
+        let idx = cellGet(i);
+        msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, immArrayGet(inAddrs, idx)), intToI64(0), intToI64(idx));
+        cellSet(i, idx + 1)
+    };
+    msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, outAddr), intToI64(0), intToI64(nIn));
+    let scBytes = if (nSc > 0) nSc * 4 else 4;
+    withAlloca(scBytes, (sp) -> {
+        let k = cellNew(0);
+        while (cellGet(k) < nSc) {
+            let idx = cellGet(k);
+            scopedPtrWriteF32Le(sp, idx * 4, immArrayGet(scArr, idx));
+            cellSet(k, idx + 1)
+        };
+        msg3_v_spi64i64(enc, selBytes, sp, intToI64(scBytes), intToI64(nIn + 1))
+    });
+    withAlloca(4, (nsp) -> {
+        scopedPtrWriteI32Le(nsp, 0, n);
+        msg3_v_spi64i64(enc, selBytes, nsp, intToI64(4), intToI64(nIn + 2))
+    });
+    dispatch1d(enc, n);
+    msg0_v(enc, c_sel("endEncoding"));
+    c_pool_pop(pool)
+}
+
+def releaseJitBuffers(inAddrs: ImmArray Int64, nIn: Int, outAddr: Int64): Void = {
+    let ri = cellNew(0);
+    while (cellGet(ri) < nIn) {
+        releaseAddrIfNonNull(immArrayGet(inAddrs, cellGet(ri)));
+        cellSet(ri, cellGet(ri) + 1)
+    };
+    releaseAddrIfNonNull(outAddr)
+}
+
+def packJitArgs(
     inGpus: Vec (Option ForeignPtr),
     outGpu: Option ForeignPtr,
-    scalars: Vec Float32,
-    n: Int
-): Void = {
-    let psoAddr = ptrToInt(pso);
+    scalars: Vec Float32
+): (ImmArray Int64, Int, Int64, ImmArray Float32, Int) = {
     let nIn = vecLen(inGpus);
     let inArrMut = arrayNew(if (nIn > 0) nIn else 1, intToI64(0));
     let i0 = cellNew(0);
@@ -839,57 +920,119 @@ pub def metalDispatchJit(
         };
         cellSet(s0, idx + 1)
     };
-    let scArr = arrayFreeze(scMut);
+    (inAddrs, nIn, outAddr, arrayFreeze(scMut), nSc)
+}
+
+// Atomic cache-lookup + dispatch inside MetalActor (zero MSL codegen on hit, zero UAF window).
+pub def metalJitTryDispatch(
+    sig: String,
+    inGpus: Vec (Option ForeignPtr),
+    outGpu: Option ForeignPtr,
+    scalars: Vec Float32,
+    n: Int
+): Bool = {
+    let (inAddrs, nIn, outAddr, scArr, nSc) = packJitArgs(inGpus, outGpu, scalars);
     actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
         None -> {
-            let ri = cellNew(0);
-            while (cellGet(ri) < nIn) {
-                releaseAddrIfNonNull(immArrayGet(inAddrs, cellGet(ri)));
-                cellSet(ri, cellGet(ri) + 1)
-            };
-            releaseAddrIfNonNull(outAddr)
+            releaseJitBuffers(inAddrs, nIn, outAddr);
+            false
         },
-        Some(ctx) -> match ptrFromInt(psoAddr) {
-            None -> {
-                let ri = cellNew(0);
-                while (cellGet(ri) < nIn) {
-                    releaseAddrIfNonNull(immArrayGet(inAddrs, cellGet(ri)));
-                    cellSet(ri, cellGet(ri) + 1)
-                };
-                releaseAddrIfNonNull(outAddr)
-            },
+        Some(ctx) -> match mapGet(ctx.jitPipelines, sig) {
             Some(psoPtr) -> {
-                let pool = c_pool_push();
-                let cb = ensureCmdBuf(ctx);
-                let enc = msg0(cb, c_sel("computeCommandEncoder"));
-                msg1_v_p(enc, c_sel("setComputePipelineState:"), psoPtr);
-                let selBuf = c_sel("setBuffer:offset:atIndex:");
-                let selBytes = c_sel("setBytes:length:atIndex:");
-                let i = cellNew(0);
-                while (cellGet(i) < nIn) {
-                    let idx = cellGet(i);
-                    msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, immArrayGet(inAddrs, idx)), intToI64(0), intToI64(idx));
-                    cellSet(i, idx + 1)
-                };
-                msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, outAddr), intToI64(0), intToI64(nIn));
-                let scBytes = if (nSc > 0) nSc * 4 else 4;
-                withAlloca(scBytes, (sp) -> {
-                    let k = cellNew(0);
-                    while (cellGet(k) < nSc) {
-                        let idx = cellGet(k);
-                        scopedPtrWriteF32Le(sp, idx * 4, immArrayGet(scArr, idx));
-                        cellSet(k, idx + 1)
-                    };
-                    msg3_v_spi64i64(enc, selBytes, sp, intToI64(scBytes), intToI64(nIn + 1))
-                });
-                withAlloca(4, (nsp) -> {
-                    scopedPtrWriteI32Le(nsp, 0, n);
-                    msg3_v_spi64i64(enc, selBytes, nsp, intToI64(4), intToI64(nIn + 2))
-                });
-                dispatch1d(enc, n);
-                msg0_v(enc, c_sel("endEncoding"));
-                c_pool_pop(pool)
+                if (n > 0) encodeJitDispatchCtx(ctx, psoPtr, inAddrs, nIn, outAddr, scArr, nSc, n)
+                else releaseJitBuffers(inAddrs, nIn, outAddr);
+                true
             },
+            None -> {
+                releaseJitBuffers(inAddrs, nIn, outAddr);
+                false
+            },
+        },
+    })
+}
+
+// Atomic check-or-compile + bounded eviction + dispatch inside MetalActor (single owner, no nested actorAsk).
+// Returns `(dispatched, didCompile)`.
+pub def metalJitCompileAndDispatch(
+    sig: String,
+    src: String,
+    fnName: String,
+    inGpus: Vec (Option ForeignPtr),
+    outGpu: Option ForeignPtr,
+    scalars: Vec Float32,
+    n: Int,
+    maxEntries: Int
+): (Bool, Bool) = {
+    let (inAddrs, nIn, outAddr, scArr, nSc) = packJitArgs(inGpus, outGpu, scalars);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseJitBuffers(inAddrs, nIn, outAddr);
+            (false, false)
+        },
+        Some(ctx) -> match mapGet(ctx.jitPipelines, sig) {
+            Some(psoPtr) -> {
+                if (n > 0) encodeJitDispatchCtx(ctx, psoPtr, inAddrs, nIn, outAddr, scArr, nSc, n)
+                else releaseJitBuffers(inAddrs, nIn, outAddr);
+                (true, false)
+            },
+            None -> {
+                if (vecLen(ctx.jitOwned) >= maxEntries) {
+                    clearMetalJitCacheCtx(ctx)
+                } else ();
+                match compileCustomKernelCtx(ctx, src, fnName) {
+                    Some(psoPtr) -> {
+                        mapInsert(ctx.jitPipelines, sig, psoPtr);
+                        vecPush(ctx.jitOwned, psoPtr);
+                        if (n > 0) encodeJitDispatchCtx(ctx, psoPtr, inAddrs, nIn, outAddr, scArr, nSc, n)
+                        else releaseJitBuffers(inAddrs, nIn, outAddr);
+                        (true, true)
+                    },
+                    None -> {
+                        releaseJitBuffers(inAddrs, nIn, outAddr);
+                        (false, false)
+                    },
+                }
+            },
+        },
+    })
+}
+
+pub def metalClearJitCache(): Void = match tryGetMetalActor() {
+    None -> (),
+    Some(a) -> actorAsk(a, (st: MetalActorState) -> match cellGet(st.ctx) {
+        None -> (),
+        Some(ctx) -> clearMetalJitCacheCtx(ctx),
+    }),
+}
+
+pub def metalCompileCustomKernel(src: String, fnName: String): Option Ptr = {
+    let addrOpt = actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> None,
+        Some(ctx) -> match compileCustomKernelCtx(ctx, src, fnName) {
+            Some(p) -> Some(ptrToInt(p)),
+            None -> None,
+        },
+    });
+    match addrOpt {
+        Some(addr) -> ptrFromInt(addr),
+        None -> None,
+    }
+}
+
+pub def metalDispatchJit(
+    pso: Ptr,
+    inGpus: Vec (Option ForeignPtr),
+    outGpu: Option ForeignPtr,
+    scalars: Vec Float32,
+    n: Int
+): Void = {
+    let psoAddr = ptrToInt(pso);
+    let (inAddrs, nIn, outAddr, scArr, nSc) = packJitArgs(inGpus, outGpu, scalars);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> releaseJitBuffers(inAddrs, nIn, outAddr),
+        Some(ctx) -> match ptrFromInt(psoAddr) {
+            None -> releaseJitBuffers(inAddrs, nIn, outAddr),
+            Some(psoPtr) -> encodeJitDispatchCtx(ctx, psoPtr, inAddrs, nIn, outAddr, scArr, nSc, n),
         },
     })
 }

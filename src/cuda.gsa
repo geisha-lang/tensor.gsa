@@ -5,7 +5,9 @@
 // to avoid per-call `_setjmp` + `gc_enter_blocking/leave_blocking` overhead.
 // Only blocking sync / D2H / H2D / host-compute calls use regular `extern`.
 
-use std.option.Option
+use std.option.{Option, Some, None}
+use std.sync.{MVar, mvarNew, mvarTake, mvarPut}
+use sys.ffi.ptrFromInt
 
 extern noalloc "gs_cu_device_count" def c_raw_cu_device_count(): Int32
 extern noalloc "gs_cu_set_bf16" def c_raw_cu_set_bf16(enabled: Int32): Void
@@ -97,9 +99,12 @@ extern noalloc "gs_cu_jit_available" def c_raw_cu_jit_available(): Int32
 extern "gs_cu_jit_compile" def c_raw_cu_jit_compile(dev: Int32, src: String, fnName: String): Option Ptr
 extern noalloc "gs_cu_jit_launch_reset" def c_cu_jit_launch_reset(): Void
 extern noalloc "gs_cu_jit_launch_push_in" def c_cu_jit_launch_push_in(p: ScopedPtr): Void
+extern noalloc "gs_cu_jit_launch_push_in" def c_cu_jit_launch_push_in_ptr(p: Ptr): Void
 extern noalloc "gs_cu_jit_launch_push_sc" def c_cu_jit_launch_push_sc(v: Float32): Void
 extern noalloc "gs_cu_jit_launch_run" def c_raw_cu_jit_launch_run(dev: Int32, fn: Ptr, out: ScopedPtr, n: Int32): Int32
+extern noalloc "gs_cu_jit_launch_run" def c_raw_cu_jit_launch_run_ptr(dev: Int32, fn: Ptr, out: Ptr, n: Int32): Int32
 extern "gs_cu_jit_clear_cache" def c_cu_jit_clear_cache(): Void
+extern noalloc "gc_foreign_ptr_get" def c_cuda_fp_raw(fp: ForeignPtr): Ptr
 extern noalloc "gs_cu_gradclip_batch_reset" def c_cu_gradclip_batch_reset(): Void
 extern noalloc "gs_cu_gradclip_batch_push" def c_cu_gradclip_batch_push(g: ScopedPtr, go: ScopedPtr, n: Int64): Void
 extern noalloc "gs_cu_gradclip_batch_run" def c_raw_cu_gradclip_batch_run(dev: Int32, maxNorm: Float32): Void
@@ -246,15 +251,28 @@ def c_cu_gemm_nt_fp8(dev: Int, m: Int, n: Int, k: Int, x: ScopedPtr, w: ScopedPt
     i32ToInt(c_raw_cu_gemm_nt_fp8(intToI32(dev), intToI32(m), intToI32(n), intToI32(k), x, w, wScaleDev, out))
 
 // ============================================================================
-// Public Geisha Wrappers
+// Public Geisha Wrappers (Serialized over shared CUDA C scratch/batch state)
 // ============================================================================
 
+def gCudaLock: MVar Void = mvarNew(())
+
+// Serialize access to process-global CUDA C scratch/batch buffers (`g_reduce_buf`,
+// `g_valid_buf`, `g_adamw_items`, `g_clip_items`, lazy `g_cublas`/`g_pool_inited`).
+// `MVar` waits via GC-safe OS condvar (no work-helping), so non-reentrant FFI calls
+// inside `withCudaLock` cannot deadlock.
+pub def withCudaLock(f: () -> a): a = {
+    let _ = mvarTake(gCudaLock);
+    let r = f();
+    mvarPut(gCudaLock, ());
+    r
+}
+
 pub def cudaDeviceCount(): Int = c_cu_device_count()
-pub def setCudaBf16(enabled: Bool): Void = c_cu_set_bf16(if (enabled) 1 else 0)
+pub def setCudaBf16(enabled: Bool): Void = withCudaLock(() -> c_cu_set_bf16(if (enabled) 1 else 0))
 
 pub def cudaAllocBuf(dev: Int, nbytes: Int64): ForeignPtr = {
     let nb = if (nbytes > intToI64(0)) nbytes else intToI64(4);
-    let ptr = c_cu_alloc(dev, nb);
+    let ptr = withCudaLock(() -> c_cu_alloc(dev, nb));
     foreignPtrNew(ptr, c_cu_free_fn(), nb)
 }
 
@@ -273,10 +291,10 @@ pub def cudaD2d(dev: Int, dst: ForeignPtr, src: ForeignPtr, nbytes: Int64): Void
     c_cu_d2d(dev, dst, src, nbytes)
 
 pub def cudaSgemm(dev: Int, ta: Bool, tb: Bool, m: Int, n: Int, k: Int, alpha: Float32, a: ForeignPtr, b: ForeignPtr, beta: Float32, c: ForeignPtr): Void =
-    c_cu_sgemm(dev, if (ta) 1 else 0, if (tb) 1 else 0, m, n, k, alpha, a, b, beta, c)
+    withCudaLock(() -> c_cu_sgemm(dev, if (ta) 1 else 0, if (tb) 1 else 0, m, n, k, alpha, a, b, beta, c))
 
 pub def cudaBgemm(dev: Int, batch: Int, ta: Bool, tb: Bool, m: Int, n: Int, k: Int, alpha: Float32, a: ForeignPtr, b: ForeignPtr, beta: Float32, c: ForeignPtr): Void =
-    c_cu_bgemm(dev, batch, if (ta) 1 else 0, if (tb) 1 else 0, m, n, k, alpha, a, b, beta, c)
+    withCudaLock(() -> c_cu_bgemm(dev, batch, if (ta) 1 else 0, if (tb) 1 else 0, m, n, k, alpha, a, b, beta, c))
 
 pub def cudaFill(dev: Int, dst: ForeignPtr, n: Int, v: Float32): Void = c_cu_fill(dev, dst, intToI64(n), v)
 pub def cudaCopy(dev: Int, dst: ForeignPtr, src: ForeignPtr, n: Int): Void = c_cu_copy(dev, dst, src, intToI64(n))
@@ -305,8 +323,8 @@ pub def cudaSliceAxisBwd(dev: Int, gy: ForeignPtr, gx: ForeignPtr, outer: Int, i
 pub def cudaSumAxis(dev: Int, x: ForeignPtr, o: ForeignPtr, outer: Int, dim: Int, inner: Int): Void = c_cu_sum_ax(dev, x, o, outer, dim, inner)
 pub def cudaMaxAxis(dev: Int, x: ForeignPtr, o: ForeignPtr, outer: Int, dim: Int, inner: Int): Void = c_cu_max_ax(dev, x, o, outer, dim, inner)
 pub def cudaMaxAxisBwd(dev: Int, x: ForeignPtr, gy: ForeignPtr, gx: ForeignPtr, outer: Int, dim: Int, inner: Int): Void = c_cu_max_ax_b(dev, x, gy, gx, outer, dim, inner)
-pub def cudaSumAll(dev: Int, x: ForeignPtr, n: Int): Float = c_cu_sum_all(dev, x, intToI64(n))
-pub def cudaSumSq(dev: Int, x: ForeignPtr, n: Int): Float = c_cu_sum_sq(dev, x, intToI64(n))
+pub def cudaSumAll(dev: Int, x: ForeignPtr, n: Int): Float = withCudaLock(() -> c_cu_sum_all(dev, x, intToI64(n)))
+pub def cudaSumSq(dev: Int, x: ForeignPtr, n: Int): Float = withCudaLock(() -> c_cu_sum_sq(dev, x, intToI64(n)))
 
 pub def cudaRmsNormFwd(dev: Int, x: ForeignPtr, w: ForeignPtr, o: ForeignPtr, rows: Int, dim: Int, eps: Float): Void = c_cu_rms_f(dev, x, w, o, rows, dim, floatToF32(eps))
 pub def cudaRmsNormBwd(dev: Int, x: ForeignPtr, w: ForeignPtr, gy: ForeignPtr, gx: ForeignPtr, gw: ForeignPtr, rows: Int, dim: Int, eps: Float): Void = c_cu_rms_b(dev, x, w, gy, gx, gw, rows, dim, floatToF32(eps))
@@ -319,11 +337,11 @@ pub def cudaSoftmaxBwd(dev: Int, y: ForeignPtr, gy: ForeignPtr, gx: ForeignPtr, 
 pub def cudaLogSumExpFwd(dev: Int, x: ForeignPtr, o: ForeignPtr, rows: Int, cols: Int): Void = c_cu_lse_f(dev, x, o, rows, cols)
 pub def cudaLogSumExpBwd(dev: Int, x: ForeignPtr, lse: ForeignPtr, gy: ForeignPtr, gx: ForeignPtr, rows: Int, cols: Int): Void = c_cu_lse_b(dev, x, lse, gy, gx, rows, cols)
 pub def cudaCrossEntropyFwd(dev: Int, logits: ForeignPtr, targets: ForeignPtr, lseOut: ForeignPtr, rows: Int, vocab: Int, ignoreIdx: Int): (Float, Int) =
-    withAlloca(4, (vp) -> {
+    withCudaLock(() -> withAlloca(4, (vp) -> {
         let loss = c_cu_ce_f(dev, logits, targets, lseOut, vp, rows, vocab, ignoreIdx);
         let valid = scopedPtrReadI32Le(vp, 0);
         (loss, valid)
-    })
+    }))
 pub def cudaCrossEntropyBwd(dev: Int, logits: ForeignPtr, lse: ForeignPtr, targets: ForeignPtr, gLoss: Float, gl: ForeignPtr, rows: Int, vocab: Int, ignoreIdx: Int, valid: Int): Void =
     c_cu_ce_b(dev, logits, lse, targets, floatToF32(gLoss), gl, rows, vocab, ignoreIdx, valid)
 pub def cudaEmbeddingFwd(dev: Int, tab: ForeignPtr, ids: ForeignPtr, o: ForeignPtr, nIds: Int, dim: Int): Void = c_cu_emb_f(dev, tab, ids, o, nIds, dim)
@@ -350,12 +368,23 @@ pub def cudaAdamwBatchRun(
     dev: Int, lr: Float32, b1: Float32, b2: Float32, eps: Float32, wd: Float32, bc1: Float32, bc2: Float32
 ): Void = c_cu_adamw_batch_run(dev, lr, b1, b2, eps, wd, bc1, bc2)
 
+pub def cudaForeignPtrAddr(fp: ForeignPtr): Int64 =
+    withForeignPtr(fp, (_) -> ptrToInt(c_cuda_fp_raw(fp)))
+
 pub def cudaJitAvailable(): Bool = c_cu_jit_available() != 0
 pub def cudaJitCompile(dev: Int, src: String, fnName: String): Option Ptr = c_cu_jit_compile(dev, src, fnName)
 pub def cudaJitLaunchReset(): Void = c_cu_jit_launch_reset()
 pub def cudaJitLaunchPushIn(p: ForeignPtr): Void = c_cu_jit_launch_push_in(p)
+pub def cudaJitLaunchPushInAddr(addr: Int64): Void = match ptrFromInt(addr) {
+    Some(p) -> c_cu_jit_launch_push_in_ptr(p),
+    None -> (),
+}
 pub def cudaJitLaunchPushSc(v: Float32): Void = c_cu_jit_launch_push_sc(v)
 pub def cudaJitLaunchRun(dev: Int, fn: Ptr, out: ForeignPtr, n: Int): Bool = c_cu_jit_launch_run(dev, fn, out, n) != 0
+pub def cudaJitLaunchRunAddr(dev: Int, fn: Ptr, outAddr: Int64, n: Int): Bool = match ptrFromInt(outAddr) {
+    Some(p) -> i32ToInt(c_raw_cu_jit_launch_run_ptr(intToI32(dev), fn, p, intToI32(n))) != 0,
+    None -> false,
+}
 pub def cudaJitClearCache(): Void = c_cu_jit_clear_cache()
 
 pub def cudaGradClipBatchReset(): Void = c_cu_gradclip_batch_reset()
