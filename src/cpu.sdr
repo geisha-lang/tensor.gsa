@@ -1,4 +1,4 @@
-// Pure-Geisha CPU Tensor Kernels (`tensor.cpu`).
+// Pure-Sidra CPU Tensor Kernels (`tensor.cpu`).
 // Uses `ForeignPtr` + `withForeignPtr` + `ScopedPtr` Float32 reads/writes and
 // LLVM math intrinsics in allocation-free leaf loops (safepoint-free & auto-vectorizable).
 
@@ -797,7 +797,7 @@ pub def cpuBcastReduceSum(
 // ============================================================================
 // Unary Math & Activations (op: 0=exp, 1=log, 2=sqrt, 3=rsqrt, 4=abs, 5=sq, 6=tanh, 7=sigmoid, 8=round, 9=silu, 10=gelu, 11=relu)
 // ============================================================================
-// Pure-Geisha safepoint-free leaf loops (only compiler intrinsics inside `while` ->
+// Pure-Sidra safepoint-free leaf loops (only compiler intrinsics inside `while` ->
 // LLVM LoopVectorizer auto-vectorizes Cephes `expf` / `tanhf` / `sigmoid` / `silu`
 // to 4-wide ARM64 NEON / 8-wide x86 AVX2 with < 1.5 ULP accuracy!).
 
@@ -1897,7 +1897,7 @@ pub def cpuCausalMaskAdd(scores: ForeignPtr, bh: Int, seq: Int): Void =
     })
 
 // ============================================================================
-// Pure-Geisha Deterministic PRNG (Box-Muller) & Fused AdamW
+// Pure-Sidra Deterministic PRNG (Box-Muller) & Fused AdamW
 // ============================================================================
 
 pub def cpuRandn(dst: ForeignPtr, n: Int, seed: Int64, std: Float): Void =
@@ -1964,7 +1964,7 @@ pub def cpuAdamwStep(
     )
 
 // ============================================================================
-// Pure-Geisha BF16 & FP8 (E4M3) Conversion Kernels (CPU / Metal Fallback)
+// Pure-Sidra BF16 & FP8 (E4M3) Conversion Kernels (CPU / Metal Fallback)
 // ============================================================================
 
 def e4m3ByteToF32(b: Int): Float32 = {

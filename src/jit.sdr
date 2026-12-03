@@ -1,6 +1,6 @@
 // Shape-Agnostic, Scalar-Lifted JIT Kernel Fusion (`tensor.jit`) + Activation Checkpointing (`checkpoint`).
 //
-// - Traces pure elementwise Geisha functions into a compact DAG (`JitTrace`)
+// - Traces pure elementwise Sidra functions into a compact DAG (`JitTrace`)
 // - Lifts all scalar constants into a runtime parameter buffer (zero recompile when `lr`/`scale`/`clamp` change!)
 // - Shape & `numel` are passed as runtime arguments (zero recompile when `batch`/`seq_len` change!)
 // - Emits fused Apple Metal MSL shaders (compiled once via `newLibraryWithSource:` & cached by topology signature)

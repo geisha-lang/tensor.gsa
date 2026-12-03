@@ -9,6 +9,7 @@ use tensor.tensor.{
     Tensor, beginTape, endTape, stampLeaf, runBackward,
     zerosLike, item, takeAdError
 }
+use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor}
 use tensor.ops.sumSqFloat
 
 // ============================================================================
@@ -33,12 +34,20 @@ instance Params Unit {
     def collectParams(_, _) = ()
 }
 
-instance (Params a) => Params (Named a) {
-    def mapParams(f, x) = match x { Named(k, v) -> Named(k, mapParams(f, v)) }
+instance (Params a) => Params (Field l a) {
+    def mapParams(f, x) = match x { Field(v) -> Field(mapParams(f, v)) }
     def zipParams(f, x, y) = match (x, y) {
-        (Named(k, a), Named(_, b)) -> Named(k, zipParams(f, a, b)),
+        (Field(a), Field(b)) -> Field(zipParams(f, a, b)),
     }
-    def collectParams(x, out) = match x { Named(_, v) -> collectParams(v, out) }
+    def collectParams(x, out) = match x { Field(v) -> collectParams(v, out) }
+}
+
+instance (Params a) => Params (Ctor l a) {
+    def mapParams(f, x) = match x { Ctor(v) -> Ctor(mapParams(f, v)) }
+    def zipParams(f, x, y) = match (x, y) {
+        (Ctor(a), Ctor(b)) -> Ctor(zipParams(f, a, b)),
+    }
+    def collectParams(x, out) = match x { Ctor(v) -> collectParams(v, out) }
 }
 
 instance (Params a, Params b) => Params (Prod a b) {

@@ -1,10 +1,10 @@
 name = "tensor"
-version = "0.2.0"
+version = "0.3.0"
 src_dir = "src"
-tests = ["tests/spec.gsa"]
+tests = ["tests/spec.sdr"]
 
 [deps]
-json = { git = "github.com/geisha-lang/json.gsa", version = "0.1.0" }
+json = { git = "github.com/sidra-lang/json.sdr", version = "0.2.0" }
 
 [target.native]
 c_sources = ["native/cuda_weak_stubs.c"]
@@ -29,6 +29,6 @@ pkg_config = "openblas"
 tool = "nvcc"
 compiler = "nvcc"
 c_sources = ["native/cuda.cu"]
-defines = ["GS_TENSOR_CUDA"]
+defines = ["SDR_TENSOR_CUDA"]
 c_flags = ["-O3"]
 link_flags = ["-L/usr/local/cuda/lib64", "-Wl,-rpath,/usr/local/cuda/lib64", "-lcudart", "-lcublas", "-lcublasLt", "-lstdc++"]

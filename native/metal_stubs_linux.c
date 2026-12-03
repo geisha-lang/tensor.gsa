@@ -1,4 +1,4 @@
-// Linux link stubs for Apple Metal / Objective-C symbols declared in `src/metal.gsa`.
+// Linux link stubs for Apple Metal / Objective-C symbols declared in `src/metal.sdr`.
 // Never executed on Linux (metalAvailable() returns false when MTLCreateSystemDefaultDevice returns NULL).
 
 #include <stddef.h>

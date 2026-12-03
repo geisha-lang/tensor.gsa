@@ -1,5 +1,5 @@
 // Universal differentiable Tensor operations (`tensor.ops`).
-// Pure-Geisha CPU kernels (`tensor.cpu`) + vendor BLAS GEMM (`tensor.backend`).
+// Pure-Sidra CPU kernels (`tensor.cpu`) + vendor BLAS GEMM (`tensor.backend`).
 
 use std.option.{Option, Some, None}
 use std.list.{listLen, listRev}

@@ -1,15 +1,18 @@
-// Pure-Geisha Safetensors reader/writer + HuggingFace-compatible `StateDict`
+// Pure-Sidra Safetensors reader/writer + HuggingFace-compatible `StateDict`
 // auto-deriving (`Named` field paths match HF `LlamaForCausalLM` 1-to-1!).
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listMap}
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet, vecToList}
-use std.map.{StrMap, strMapNew, strMapInsert, strMapGet}
+use std.map.{Map, mapNew, mapInsert, mapGet}
 use std.str.intToStr
 use std.codec.{Value, VObj, VArr, VStr, VInt, object, array, strVal, i64Val, (:=)}
 use json.{parse, stringify, stringifyPretty}
-use sys.fs.{Mmap, writeFile, withMmap}
+use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, fieldName}
+use sys.fs.{Mmap, writeFile, withMmap, mmapLen, mmapSliceToString, mmapReadBytes}
+use std.bytes.{bytesWithPtr}
+use sys.ffi.{scopedCopyBytes, scopedReadI64Le}
 use tensor.backend.{Device, Cpu}
 use tensor.tensor.{Tensor, allocTensorOn, toDevice, tensorDevice}
 
@@ -18,7 +21,7 @@ extern "fclose" def c_raw_fclose(fp: Ptr): Int32
 def c_fclose(fp: Ptr): Int = i32ToInt(c_raw_fclose(fp))
 extern "fwrite" def c_fwrite_buf(buf: ScopedPtr, sz: Int64, n: Int64, fp: Ptr): Int64
 extern "fwrite" def c_fwrite_str(buf: String, sz: Int64, n: Int64, fp: Ptr): Int64
-extern noalloc "memcpy" def c_memcpy_to_scoped(dst: ScopedPtr, src: Ptr, n: Int64): Ptr
+extern noalloc "memcpy" def c_memcpy_to_scoped(dst: ScopedPtr, src: ScopedPtr, n: Int64): Ptr
 
 // ============================================================================
 // `StateDict` Concept (auto-derivable via `data T : StateDict { ... }`)
@@ -26,7 +29,7 @@ extern noalloc "memcpy" def c_memcpy_to_scoped(dst: ScopedPtr, src: Ptr, n: Int6
 
 pub concept StateDict a {
     def collectState(prefix: String, x: a, out: Vec (String, Tensor)): Void,
-    def loadState(prefix: String, x: a, tbl: StrMap Tensor, errOut: Cell (Option String)): a
+    def loadState(prefix: String, x: a, tbl: Map String Tensor, errOut: Cell (Option String)): a
 }
 
 verified def joinKey(prefix: String, seg: String): String =
@@ -34,7 +37,7 @@ verified def joinKey(prefix: String, seg: String): String =
 
 instance StateDict Tensor {
     def collectState(prefix, t, out) = vecPush(out, (prefix, t))
-    def loadState(prefix, t, tbl, errOut) = match strMapGet(tbl, prefix) {
+    def loadState(prefix, t, tbl, errOut) = match mapGet(tbl, prefix) {
         Some(loaded) -> toDevice(loaded, tensorDevice(t)),
         None -> {
             match cellGet(errOut) {
@@ -51,12 +54,27 @@ instance StateDict Unit {
     def loadState(_, u, _, _) = u
 }
 
-instance (StateDict a) => StateDict (Named a) {
+instance (KnownLabel l, StateDict a) => StateDict (Field l a) {
+    def collectState(prefix, x, out) = {
+        let k = fieldName(x);
+        match x {
+            Field(v) -> collectState(joinKey(prefix, k), v, out),
+        }
+    }
+    def loadState(prefix, x, tbl, errOut) = {
+        let k = fieldName(x);
+        match x {
+            Field(v) -> Field(loadState(joinKey(prefix, k), v, tbl, errOut)),
+        }
+    }
+}
+
+instance (StateDict a) => StateDict (Ctor l a) {
     def collectState(prefix, x, out) = match x {
-        Named(k, v) -> collectState(joinKey(prefix, k), v, out),
+        Ctor(v) -> collectState(prefix, v, out),
     }
     def loadState(prefix, x, tbl, errOut) = match x {
-        Named(k, v) -> Named(k, loadState(joinKey(prefix, k), v, tbl, errOut)),
+        Ctor(v) -> Ctor(loadState(prefix, v, tbl, errOut)),
     }
 }
 
@@ -152,12 +170,12 @@ pub def stateDictList(model): forall m. (StateDict m) => m -> List (String, Tens
 }
 
 // ============================================================================
-// Pure-Geisha Safetensors Writer & Reader
+// Pure-Sidra Safetensors Writer & Reader
 // ============================================================================
 
 pub def saveSafetensors(path, model): forall m. (StateDict m) => (String, m) -> Result Int String = {
     let entries = stateDictList(model);
-    let headerFields = cellNew([("__metadata__", object([("format", strVal("pt")), ("framework", strVal("tensor.gsa"))]))]);
+    let headerFields = cellNew([("__metadata__", object([("format", strVal("pt")), ("framework", strVal("tensor.sdr"))]))]);
     let hostTensors = vecNew();
     let offset = cellNew(intToI64(0));
     let cur = cellNew(entries);
@@ -300,20 +318,22 @@ def advancePtr64(p: Ptr, off: Int64): Ptr = {
 
 pub def loadSafetensors(path, template): forall m. (StateDict m) => (String, m) -> Result m String = {
     let res = withMmap(path, (mm: Mmap) -> {
-        if (mm.len < intToI64(8)) {
+        let mmLen = mmapLen(mm);
+        if (mmLen < intToI64(8)) {
             Err("Invalid safetensors file: shorter than 8-byte header length")
         } else {
-            let hlen = ptrReadI64Le(mm.ptr, 0);
-            if (hlen <= intToI64(0) || hlen > intToI64(104857600) || hlen > mm.len - intToI64(8)) {
+            let hlenBytes = mmapReadBytes(mm, 0, 8);
+            let hlen = bytesWithPtr(hlenBytes, (p: ScopedPtr, _n: Int) -> scopedReadI64Le(p, 0));
+            if (hlen <= intToI64(0) || hlen > intToI64(104857600) || hlen > mmLen - intToI64(8)) {
                 Err("Invalid safetensors header length")
             } else {
                 let hlenInt = i64ToInt(hlen);
-                let headerStr = ptrSliceToString(ptrOffset(mm.ptr, 8), hlenInt);
+                let headerStr = mmapSliceToString(mm, 8, hlenInt);
                 let dataBase64 = intToI64(8) + hlen;
                 match parse(headerStr) {
                     Err(e) -> Err("Safetensors JSON header error: " + e),
                     Ok(VObj(entries)) -> {
-                        let tbl = strMapNew();
+                        let tbl = mapNew();
                         let parseErr: Cell (Option String) = cellNew(None);
                         let cur = cellNew(entries);
                         while (match cellGet(cur) { Nil -> false, _ -> match cellGet(parseErr) { None -> true, Some(_) -> false } }) {
@@ -326,11 +346,14 @@ pub def loadSafetensors(path, template): forall m. (StateDict m) => (String, m) 
                                                     (Ok((sh, numel64)), Ok(elemBytes)) -> {
                                                         match safeMulI64Bound(numel64, intToI64(elemBytes), intToI64(2147483647)) {
                                                             Some(expectedBytes64) -> {
-                                                                if (validSafetensorsSlice(dataBase64, mm.len, sOff, eOff, expectedBytes64)) {
+                                                                if (validSafetensorsSlice(dataBase64, mmLen, sOff, eOff, expectedBytes64)) {
                                                                     let t = allocTensorOn(sh, Cpu);
-                                                                    let srcPtr = advancePtr64(mm.ptr, dataBase64 + sOff);
-                                                                    let _ = c_memcpy_to_scoped(t.buf, srcPtr, expectedBytes64);
-                                                                    strMapInsert(tbl, k, t)
+                                                                    let bs = mmapReadBytes(mm, i64ToInt(dataBase64 + sOff), i64ToInt(expectedBytes64));
+                                                                    bytesWithPtr(bs, (srcPtr: ScopedPtr, _n: Int) -> {
+                                                                        let _ = c_memcpy_to_scoped(t.buf, srcPtr, expectedBytes64);
+                                                                        ()
+                                                                    });
+                                                                    mapInsert(tbl, k, t)
                                                                 } else {
                                                                     cellSet(parseErr, Some("Invalid safetensors data_offsets/byte length for tensor: " + k))
                                                                 }
