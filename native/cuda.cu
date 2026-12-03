@@ -37,12 +37,19 @@
 #define GS_UOP_GELU    10
 #define GS_UOP_RELU    11
 
+static pthread_mutex_t g_cublas_init_mutex = PTHREAD_MUTEX_INITIALIZER;
 static cublasHandle_t g_cublas[16] = {NULL};
 static int32_t g_cuda_bf16_gemm = 0;
 static int32_t g_pool_inited[16] = {0};
 
+static inline int32_t clamp_dev_slot(int32_t dev_id) {
+    return (dev_id >= 0 && dev_id < 16) ? dev_id : 0;
+}
+
 static void ensure_mempool(int32_t dev_id) {
-    if (dev_id >= 0 && dev_id < 16 && !g_pool_inited[dev_id]) {
+    if (dev_id < 0 || dev_id >= 16) return;
+    pthread_mutex_lock(&g_cublas_init_mutex);
+    if (!g_pool_inited[dev_id]) {
         g_pool_inited[dev_id] = 1;
         cudaMemPool_t pool = NULL;
         if (cudaDeviceGetDefaultMemPool(&pool, dev_id) == cudaSuccess && pool != NULL) {
@@ -50,16 +57,22 @@ static void ensure_mempool(int32_t dev_id) {
             cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
         }
     }
+    pthread_mutex_unlock(&g_cublas_init_mutex);
 }
 
 static cublasHandle_t get_cublas(int32_t dev_id) {
-    int32_t slot = (dev_id >= 0 && dev_id < 16) ? dev_id : 0;
+    int32_t slot = clamp_dev_slot(dev_id);
     cudaSetDevice(slot);
+    pthread_mutex_lock(&g_cublas_init_mutex);
     if (!g_cublas[slot]) {
         cublasCreate(&g_cublas[slot]);
-        cublasSetMathMode(g_cublas[slot], CUBLAS_TF32_TENSOR_OP_MATH);
+        if (g_cublas[slot]) {
+            cublasSetMathMode(g_cublas[slot], CUBLAS_TF32_TENSOR_OP_MATH);
+        }
     }
-    return g_cublas[slot];
+    cublasHandle_t h = g_cublas[slot];
+    pthread_mutex_unlock(&g_cublas_init_mutex);
+    return h;
 }
 
 static inline int grid1d(int64_t n) { return (int)((n + 255) / 256); }
@@ -862,36 +875,40 @@ void gs_cu_max_ax_b(int32_t d, const float *x, const float *gy, float *gx, int32
     if (tot > 0 && dim > 0) k_max_axis_bwd<<<grid1d(tot), 256>>>(x, gy, gx, out0, dim, in0);
 }
 
-static float *g_reduce_buf = NULL;
-static int32_t *g_valid_buf = NULL;
+static float *g_reduce_buf[16] = {NULL};
+static int32_t *g_valid_buf[16] = {NULL};
 
-static void ensure_scratch(int32_t d) {
-    cudaSetDevice(d);
-    if (!g_reduce_buf) cudaMalloc(&g_reduce_buf, sizeof(float));
-    if (!g_valid_buf) cudaMalloc(&g_valid_buf, sizeof(int32_t));
+static int32_t ensure_scratch(int32_t d) {
+    int32_t slot = clamp_dev_slot(d);
+    cudaSetDevice(slot);
+    if (!g_reduce_buf[slot]) cudaMalloc(&g_reduce_buf[slot], sizeof(float));
+    if (!g_valid_buf[slot]) cudaMalloc(&g_valid_buf[slot], sizeof(int32_t));
+    return slot;
 }
 
 double gs_cu_sum_all(int32_t d, const float *x, int64_t n) {
     if (n <= 0) return 0.0;
-    ensure_scratch(d);
-    cudaMemsetAsync(g_reduce_buf, 0, sizeof(float), 0);
+    int32_t slot = ensure_scratch(d);
+    if (!g_reduce_buf[slot]) return 0.0;
+    cudaMemsetAsync(g_reduce_buf[slot], 0, sizeof(float), 0);
     int blocks = (int)((n + 255) / 256);
     if (blocks > 1024) blocks = 1024;
-    k_reduce_sum_all<<<blocks, 256>>>(x, g_reduce_buf, n, 0);
+    k_reduce_sum_all<<<blocks, 256>>>(x, g_reduce_buf[slot], n, 0);
     float res = 0.0f;
-    cudaMemcpy(&res, g_reduce_buf, sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&res, g_reduce_buf[slot], sizeof(float), cudaMemcpyDeviceToHost);
     return (double)res;
 }
 
 double gs_cu_sum_sq(int32_t d, const float *x, int64_t n) {
     if (n <= 0) return 0.0;
-    ensure_scratch(d);
-    cudaMemsetAsync(g_reduce_buf, 0, sizeof(float), 0);
+    int32_t slot = ensure_scratch(d);
+    if (!g_reduce_buf[slot]) return 0.0;
+    cudaMemsetAsync(g_reduce_buf[slot], 0, sizeof(float), 0);
     int blocks = (int)((n + 255) / 256);
     if (blocks > 1024) blocks = 1024;
-    k_reduce_sum_all<<<blocks, 256>>>(x, g_reduce_buf, n, 1);
+    k_reduce_sum_all<<<blocks, 256>>>(x, g_reduce_buf[slot], n, 1);
     float res = 0.0f;
-    cudaMemcpy(&res, g_reduce_buf, sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&res, g_reduce_buf[slot], sizeof(float), cudaMemcpyDeviceToHost);
     return (double)res;
 }
 
@@ -945,14 +962,18 @@ double gs_cu_ce_f(int32_t d, const float *logits, const int32_t *targets, float 
         if (valid_out) *valid_out = 0;
         return 0.0;
     }
-    ensure_scratch(d);
-    cudaMemsetAsync(g_reduce_buf, 0, sizeof(float), 0);
-    cudaMemsetAsync(g_valid_buf, 0, sizeof(int32_t), 0);
-    k_ce_fused_fwd<<<rows, 256>>>(logits, targets, lse_out, g_reduce_buf, g_valid_buf, rows, vocab, ignore_idx);
+    int32_t slot = ensure_scratch(d);
+    if (!g_reduce_buf[slot] || !g_valid_buf[slot]) {
+        if (valid_out) *valid_out = 0;
+        return 0.0;
+    }
+    cudaMemsetAsync(g_reduce_buf[slot], 0, sizeof(float), 0);
+    cudaMemsetAsync(g_valid_buf[slot], 0, sizeof(int32_t), 0);
+    k_ce_fused_fwd<<<rows, 256>>>(logits, targets, lse_out, g_reduce_buf[slot], g_valid_buf[slot], rows, vocab, ignore_idx);
     float loss_sum = 0.0f;
     int32_t valid = 0;
-    cudaMemcpy(&loss_sum, g_reduce_buf, sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(&valid, g_valid_buf, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&loss_sum, g_reduce_buf[slot], sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&valid, g_valid_buf[slot], sizeof(int32_t), cudaMemcpyDeviceToHost);
     if (valid_out) *valid_out = valid;
     return valid > 0 ? (double)loss_sum / (double)valid : 0.0;
 }
@@ -1038,8 +1059,8 @@ void gs_cu_adamw(
     if (n > 0) k_adamw<<<grid1d(n), 256>>>(p, g, m, v, po, mo, vo, n, lr, b1, b2, eps, wd, bc1, bc2);
 }
 
-static void *g_adamw_meta_buf = NULL;
-static size_t g_adamw_meta_cap = 0;
+static void *g_adamw_meta_buf[16] = {NULL};
+static size_t g_adamw_meta_cap[16] = {0};
 
 typedef struct {
     const float *p, *g, *m, *v;
@@ -1078,7 +1099,8 @@ void gs_cu_adamw_batch_run(
     int32_t count = g_adamw_count;
     g_adamw_count = 0;
     if (count <= 0) return;
-    cudaSetDevice(d);
+    int32_t slot = clamp_dev_slot(d);
+    cudaSetDevice(slot);
     if (count == 1) {
         AdamwItem *it = &g_adamw_items[0];
         k_adamw<<<grid1d(it->n), 256>>>(it->p, it->g, it->m, it->v, it->po, it->mo, it->vo, it->n, lr, b1, b2, eps, wd, bc1, bc2);
@@ -1099,11 +1121,11 @@ void gs_cu_adamw_batch_run(
         }
         return;
     }
-    if (need > g_adamw_meta_cap) {
-        if (g_adamw_meta_buf) cudaFree(g_adamw_meta_buf);
-        if (cudaMalloc(&g_adamw_meta_buf, need) != cudaSuccess) {
-            g_adamw_meta_buf = NULL;
-            g_adamw_meta_cap = 0;
+    if (need > g_adamw_meta_cap[slot]) {
+        if (g_adamw_meta_buf[slot]) cudaFree(g_adamw_meta_buf[slot]);
+        if (cudaMalloc(&g_adamw_meta_buf[slot], need) != cudaSuccess) {
+            g_adamw_meta_buf[slot] = NULL;
+            g_adamw_meta_cap[slot] = 0;
             free(host_pack);
             for (int32_t i = 0; i < count; i++) {
                 AdamwItem *it = &g_adamw_items[i];
@@ -1111,7 +1133,7 @@ void gs_cu_adamw_batch_run(
             }
             return;
         }
-        g_adamw_meta_cap = need;
+        g_adamw_meta_cap[slot] = need;
     }
     char *hb = (char *)host_pack;
     const float **hps = (const float **)(hb + 0 * chunk);
@@ -1132,9 +1154,9 @@ void gs_cu_adamw_batch_run(
         hvos[i] = g_adamw_items[i].vo;
         hnum[i] = g_adamw_items[i].n;
     }
-    cudaMemcpy(g_adamw_meta_buf, host_pack, need, cudaMemcpyHostToDevice);
+    cudaMemcpy(g_adamw_meta_buf[slot], host_pack, need, cudaMemcpyHostToDevice);
     free(host_pack);
-    char *db = (char *)g_adamw_meta_buf;
+    char *db = (char *)g_adamw_meta_buf[slot];
     const float **d_ps = (const float **)(db + 0 * chunk);
     const float **d_gs = (const float **)(db + 1 * chunk);
     const float **d_ms = (const float **)(db + 2 * chunk);
@@ -1174,7 +1196,6 @@ typedef int (*FnCuModUnload)(void *);
 typedef int (*FnCuModGetFn)(void **, void *, const char *);
 typedef int (*FnCuLaunch)(void *, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, void *, void **, void **);
 
-static int g_jit_probed = 0;
 static int g_jit_ready = 0;
 static FnNvrtcCreate p_nvrtcCreate = NULL;
 static FnNvrtcCompile p_nvrtcCompile = NULL;
@@ -1205,16 +1226,16 @@ static void track_jit_mod(int32_t dev_id, void *mod) {
     g_jit_mod_count++;
 }
 
-static int ensure_nvrtc_loaded(void) {
-    if (g_jit_probed) return g_jit_ready;
-    g_jit_probed = 1;
+static pthread_once_t g_jit_once = PTHREAD_ONCE_INIT;
+
+static void init_nvrtc_once(void) {
     const char *nvrtc_names[] = {"libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so.11.2", NULL};
     void *h_nvrtc = NULL;
     for (int i = 0; nvrtc_names[i] && !h_nvrtc; i++) {
         h_nvrtc = dlopen(nvrtc_names[i], RTLD_LAZY | RTLD_LOCAL);
     }
     void *h_cuda = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!h_nvrtc || !h_cuda) return 0;
+    if (!h_nvrtc || !h_cuda) return;
     p_nvrtcCreate = (FnNvrtcCreate)dlsym(h_nvrtc, "nvrtcCreateProgram");
     p_nvrtcCompile = (FnNvrtcCompile)dlsym(h_nvrtc, "nvrtcCompileProgram");
     p_nvrtcGetPtxSize = (FnNvrtcGetPtxSize)dlsym(h_nvrtc, "nvrtcGetPTXSize");
@@ -1228,6 +1249,10 @@ static int ensure_nvrtc_loaded(void) {
         p_cuModLoadData && p_cuModGetFn && p_cuLaunch) {
         g_jit_ready = 1;
     }
+}
+
+static int ensure_nvrtc_loaded(void) {
+    pthread_once(&g_jit_once, init_nvrtc_once);
     return g_jit_ready;
 }
 
@@ -1288,8 +1313,8 @@ static int32_t g_jit_n_in = 0;
 static float *g_jit_scs = NULL;
 static int32_t g_jit_n_sc = 0;
 static int32_t g_jit_sc_host_cap = 0;
-static float *g_jit_sc_dev = NULL;
-static int32_t g_jit_sc_cap = 0;
+static float *g_jit_sc_dev[16] = {NULL};
+static int32_t g_jit_sc_cap[16] = {0};
 
 void gs_cu_jit_launch_reset(void) {
     g_jit_n_in = 0;
@@ -1313,19 +1338,20 @@ void gs_cu_jit_launch_push_sc(float v) {
 
 int32_t gs_cu_jit_launch_run(int32_t dev_id, void *fn, void *out_ptr, int32_t n) {
     if (!fn || n <= 0 || !p_cuLaunch) return 0;
-    cudaSetDevice(dev_id);
+    int32_t slot = clamp_dev_slot(dev_id);
+    cudaSetDevice(slot);
     int32_t sc_cnt = g_jit_n_sc > 0 ? g_jit_n_sc : 1;
-    if (sc_cnt > g_jit_sc_cap) {
-        if (g_jit_sc_dev) cudaFree(g_jit_sc_dev);
-        if (cudaMalloc(&g_jit_sc_dev, (size_t)sc_cnt * sizeof(float)) != cudaSuccess) {
-            g_jit_sc_dev = NULL;
-            g_jit_sc_cap = 0;
+    if (sc_cnt > g_jit_sc_cap[slot]) {
+        if (g_jit_sc_dev[slot]) cudaFree(g_jit_sc_dev[slot]);
+        if (cudaMalloc(&g_jit_sc_dev[slot], (size_t)sc_cnt * sizeof(float)) != cudaSuccess) {
+            g_jit_sc_dev[slot] = NULL;
+            g_jit_sc_cap[slot] = 0;
             return 0;
         }
-        g_jit_sc_cap = sc_cnt;
+        g_jit_sc_cap[slot] = sc_cnt;
     }
     if (g_jit_n_sc > 0) {
-        if (cudaMemcpyAsync(g_jit_sc_dev, g_jit_scs, (size_t)g_jit_n_sc * sizeof(float), cudaMemcpyHostToDevice, 0) != cudaSuccess) {
+        if (cudaMemcpyAsync(g_jit_sc_dev[slot], g_jit_scs, (size_t)g_jit_n_sc * sizeof(float), cudaMemcpyHostToDevice, 0) != cudaSuccess) {
             return 0;
         }
     }
@@ -1333,7 +1359,7 @@ int32_t gs_cu_jit_launch_run(int32_t dev_id, void *fn, void *out_ptr, int32_t n)
     int32_t k = 0;
     for (int32_t i = 0; i < g_jit_n_in; i++) args[k++] = (void *)&g_jit_ins[i];
     args[k++] = (void *)&out_ptr;
-    args[k++] = (void *)&g_jit_sc_dev;
+    args[k++] = (void *)&g_jit_sc_dev[slot];
     args[k++] = (void *)&n;
     int rc = p_cuLaunch(fn, (unsigned int)grid1d(n), 1, 1, 256, 1, 1, 0, NULL, args, NULL);
     return rc == 0 ? 1 : 0;
@@ -1352,8 +1378,8 @@ typedef struct {
 static GradClipItem *g_clip_items = NULL;
 static int32_t g_clip_count = 0;
 static int32_t g_clip_cap = 0;
-static void *g_clip_meta_buf = NULL;
-static size_t g_clip_meta_cap = 0;
+static void *g_clip_meta_buf[16] = {NULL};
+static size_t g_clip_meta_cap[16] = {0};
 
 void gs_cu_gradclip_batch_reset(void) {
     g_clip_count = 0;
@@ -1376,7 +1402,8 @@ void gs_cu_gradclip_batch_run(int32_t d, float max_norm) {
     int32_t count = g_clip_count;
     g_clip_count = 0;
     if (count <= 0) return;
-    ensure_scratch(d);
+    int32_t slot = ensure_scratch(d);
+    if (!g_reduce_buf[slot]) return;
     int64_t max_n = 0;
     for (int32_t i = 0; i < count; i++) {
         if (g_clip_items[i].n > max_n) max_n = g_clip_items[i].n;
@@ -1386,15 +1413,15 @@ void gs_cu_gradclip_batch_run(int32_t d, float max_norm) {
     size_t need = 3 * chunk;
     void *host_pack = malloc(need);
     if (!host_pack) return;
-    if (need > g_clip_meta_cap) {
-        if (g_clip_meta_buf) cudaFree(g_clip_meta_buf);
-        if (cudaMalloc(&g_clip_meta_buf, need) != cudaSuccess) {
-            g_clip_meta_buf = NULL;
-            g_clip_meta_cap = 0;
+    if (need > g_clip_meta_cap[slot]) {
+        if (g_clip_meta_buf[slot]) cudaFree(g_clip_meta_buf[slot]);
+        if (cudaMalloc(&g_clip_meta_buf[slot], need) != cudaSuccess) {
+            g_clip_meta_buf[slot] = NULL;
+            g_clip_meta_cap[slot] = 0;
             free(host_pack);
             return;
         }
-        g_clip_meta_cap = need;
+        g_clip_meta_cap[slot] = need;
     }
     char *hb = (char *)host_pack;
     const float **hgs = (const float **)(hb + 0 * chunk);
@@ -1405,13 +1432,13 @@ void gs_cu_gradclip_batch_run(int32_t d, float max_norm) {
         hgos[i] = g_clip_items[i].go;
         hnum[i] = g_clip_items[i].n;
     }
-    cudaMemcpy(g_clip_meta_buf, host_pack, need, cudaMemcpyHostToDevice);
+    cudaMemcpy(g_clip_meta_buf[slot], host_pack, need, cudaMemcpyHostToDevice);
     free(host_pack);
-    char *db = (char *)g_clip_meta_buf;
+    char *db = (char *)g_clip_meta_buf[slot];
     const float **d_gs = (const float **)(db + 0 * chunk);
     float **d_gos = (float **)(db + 1 * chunk);
     int64_t *d_num = (int64_t *)(db + 2 * chunk);
-    cudaMemsetAsync(g_reduce_buf, 0, sizeof(float), 0);
+    cudaMemsetAsync(g_reduce_buf[slot], 0, sizeof(float), 0);
     int bx = grid1d((max_n >> 2) + 1);
     if (bx > 1024) bx = 1024;
     int32_t off = 0;
@@ -1419,7 +1446,7 @@ void gs_cu_gradclip_batch_run(int32_t d, float max_norm) {
         int32_t batch = count - off;
         if (batch > 65535) batch = 65535;
         dim3 grid((unsigned int)bx, (unsigned int)batch);
-        k_sum_sq_multi<<<grid, 256>>>(batch, d_gs + off, d_num + off, g_reduce_buf);
+        k_sum_sq_multi<<<grid, 256>>>(batch, d_gs + off, d_num + off, g_reduce_buf[slot]);
         off += batch;
     }
     off = 0;
@@ -1427,7 +1454,7 @@ void gs_cu_gradclip_batch_run(int32_t d, float max_norm) {
         int32_t batch = count - off;
         if (batch > 65535) batch = 65535;
         dim3 grid((unsigned int)bx, (unsigned int)batch);
-        k_clip_scale_multi<<<grid, 256>>>(batch, d_gs + off, d_gos + off, d_num + off, g_reduce_buf, max_norm);
+        k_clip_scale_multi<<<grid, 256>>>(batch, d_gs + off, d_gos + off, d_num + off, g_reduce_buf[slot], max_norm);
         off += batch;
     }
 }

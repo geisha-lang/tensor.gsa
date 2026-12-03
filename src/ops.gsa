@@ -37,7 +37,7 @@ use tensor.tensor.{
     allocTensorOn, fullOn, zerosOn, cloneTensor, detach, item, axpyInPlace,
     shapeEq, dimAt, normalizeAxis, broadcastShape, broadcastStrides, packI32List,
     customVjp, resolveTape, findActiveTape,
-    isMetal, isCuda, syncDevice, checkSavedVersion,
+    isMetal, isCuda, syncDevice, checkSavedVersion, checkTapeReadVersion,
     IrOp, IrBin, IrUnary, IrScale, IrAddScalar, IrPowScalar, IrClamp, IrLeakyRelu,
     JitTrace, resolveJitTrace, abortIfSymbolic, jitPushScalar, jitRecordNode
 }
@@ -1081,8 +1081,11 @@ pub def logSumExpLast(x: Tensor): Tensor = {
 
 pub def sumSqFloat(x: Tensor): Float =
     if (abortIfSymbolic(x)) 0.0
-    else if (isCuda(x.device)) cudaSumSq(devId(x.device), x.buf, x.numel)
-    else { syncDevice(x.device); cpuSumSq(x.buf, x.numel) }
+    else {
+        checkTapeReadVersion(x);
+        if (isCuda(x.device)) cudaSumSq(devId(x.device), x.buf, x.numel)
+        else { syncDevice(x.device); cpuSumSq(x.buf, x.numel) }
+    }
 
 pub def l2NormFloat(x: Tensor): Float =
     f32ToFloat(mathSqrtF32(floatToF32(sumSqFloat(x))))

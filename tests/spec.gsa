@@ -1080,7 +1080,7 @@ def testRound2AstraRegressions(): Result Void String = {
     let rt2d = fromImmArrayOn([2, 3], arr2d, if (metalAvailable()) Metal(0) else Cpu);
     let _ = assertTrue("imm_array_2d_roundtrip", absF(getAt(rt2d, 2) - 3.5) < 1.0e-6 && absF(getAt(rt2d, 5) + 6.25) < 1.0e-6)?;
 
-    // 6. Positional `customVjp` API check (2 inputs)
+    // 6. Positional `customVjp` API check (2 inputs) + gradient count mismatch error
     let (_, gCvjp) = valueAndGrad(
         OpsNet { x: fromList([1], [2.0]), w: fromList([1], [5.0]), b: fromList([1], [0.0]) },
         (m: OpsNet) -> {
@@ -1090,6 +1090,45 @@ def testRound2AstraRegressions(): Result Void String = {
         }
     );
     let _ = assertTrue("positional_custom_vjp", absF(item(gCvjp.x) - 5.0) < 1.0e-5 && absF(item(gCvjp.w) - 2.0) < 1.0e-5)?;
+
+    let badCvjp = tryValueAndGrad(
+        OpsNet { x: fromList([1], [2.0]), w: fromList([1], [5.0]), b: fromList([1], [0.0]) },
+        (m: OpsNet) -> {
+            let out = fullOn([1], item(m.x) * item(m.w), Cpu);
+            let y = customVjp([m.x, m.w], out, (g: Tensor) -> [scale(g, 5.0)]);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("custom_vjp_grad_count_mismatch_err", match badCvjp { Err(_) -> true, Ok(_) -> false })?;
+
+    // 7. Round 2 Astra probes:
+    // (a) Legal `fromImmArray(y.shape, toImmArray(square(x)))` inside `jit1` must fall back cleanly (= 13.0)
+    let rRtImm = jit1(fromList([2], [2.0, 3.0]), (s) -> {
+        let y = square(s);
+        let y2 = fromImmArray(y.shape, toImmArray(y));
+        sumAll(y2)
+    });
+    let _ = assertTrue("jit_to_from_imm_roundtrip_fallback", absF(item(rRtImm) - 13.0) < 1.0e-5)?;
+
+    // (b) `valueAndGrad(square(t), ...)` inside `jit1` must abort trace and match eager (= 21.0)
+    let jitAdFn = (t: Tensor) -> {
+        let (_, g) = valueAndGrad(square(t), (u: Tensor) -> square(u));
+        addScalar(addScalar(addScalar(addScalar(t, item(g)), 0.0), 0.0), 0.0)
+    };
+    let eagerAd = item(jitAdFn(fromList([1], [3.0])));
+    let jitAd = item(jit1(fromList([1], [3.0]), jitAdFn));
+    let _ = assertTrue("jit_inner_valueAndGrad_parity", absF(eagerAd - 21.0) < 1.0e-5 && absF(jitAd - 21.0) < 1.0e-5)?;
+
+    // (c) `checkpoint` closure reading captured outer param via `item(w)` detects in-place mutation of `w`
+    let ckScalarCap = tryValueAndGrad(
+        OpsNet { x: fromList([1], [3.0]), w: fromList([1], [5.0]), b: fromList([1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> scale(u, item(m.w)));
+            axpyInPlace(1.0, m.w, m.w);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_inplace_scalar_read_detected", match ckScalarCap { Err(_) -> true, Ok(_) -> false })?;
     Ok(())
 }
 

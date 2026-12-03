@@ -9,13 +9,10 @@
 // - `checkpoint(x, fn)`: O(sqrt(L)) activation checkpointing via `customVjp`
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet, vecSet, vecClear}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapClear}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet}
 use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
 use std.str.intToStr
-use std.sync.{AtomicInt, atomicNew, atomicLoad, atomicAdd, MVar, mvarNew, mvarTake, mvarPut}
-use std.actor.{Actor, actorSpawn, actorAsk}
-use sys.ffi.ptrFromInt
+use std.sync.{AtomicInt, atomicNew, atomicLoad, atomicAdd}
 use tensor.backend.devId
 use tensor.tensor.{
     Tensor, Tape, TapeNode, IrOp, IrInput, IrBin, IrUnary, IrScale, IrAddScalar, IrPowScalar, IrClamp, IrLeakyRelu,
@@ -25,69 +22,22 @@ use tensor.tensor.{
     takeAdError, recordAdError, snapshotTapeVersions, checkCapturedVersionSnap
 }
 use tensor.metal.{metalJitTryDispatch, metalJitCompileAndDispatch, metalClearJitCache}
-use tensor.cuda.{
-    cudaJitAvailable, cudaJitCompile, cudaJitLaunchReset,
-    cudaJitLaunchPushInAddr, cudaJitLaunchPushSc, cudaJitLaunchRunAddr, cudaJitClearCache,
-    cudaForeignPtrAddr, cudaSync
-}
+use tensor.cuda.{cudaJitAvailable, cudaJitTryDispatch, cudaJitCompileAndDispatch, cudaClearJitCache}
 
 // ============================================================================
-// Pipeline Cache & Compile Stats (Bounded + Reclaimable, Actor-Serialized)
+// Pipeline Cache & Compile Stats (Single-Owner MetalActor / CudaJitActor)
 // ============================================================================
 
-// Metal JIT pipelines live directly inside `MetalActor` (`tensor.metal`) so lookup,
-// compile, eviction, and command-buffer encoding are atomic under a single actor with
-// zero UAF window and zero nested `actorAsk`. `CudaJitActor` owns CUDA NVRTC kernels
-// and the `g_jit_*` launch staging buffers atomically under one actor.
-data CudaJitState {
-    cudaKernels: Map String Int64,
-    cudaCount: Cell Int,
-}
-
-def gCudaJitSlot: MVar (Option (Actor CudaJitState)) = mvarNew(None)
 def gJitCacheMaxEntries: Int = 512
 def gJitCompileCount: AtomicInt = atomicNew(0)
 def gJitCacheHits: AtomicInt = atomicNew(0)
 
-def getCudaJitActor(): Actor CudaJitState = {
-    let cur = mvarTake(gCudaJitSlot);
-    match cur {
-        Some(a) -> {
-            mvarPut(gCudaJitSlot, Some(a));
-            a
-        },
-        None -> {
-            let a = actorSpawn(() -> CudaJitState {
-                cudaKernels: mapNew(),
-                cudaCount: cellNew(0),
-            });
-            mvarPut(gCudaJitSlot, Some(a));
-            a
-        },
-    }
-}
-
-def tryGetCudaJitActor(): Option (Actor CudaJitState) = {
-    let cur = mvarTake(gCudaJitSlot);
-    mvarPut(gCudaJitSlot, cur);
-    cur
-}
-
 pub def jitCompileCount(): Int = atomicLoad(gJitCompileCount)
 pub def jitCacheHits(): Int = atomicLoad(gJitCacheHits)
 
-def clearCudaJitState(st: CudaJitState): Void = {
-    cudaJitClearCache();
-    cellSet(st.cudaCount, 0);
-    mapClear(st.cudaKernels)
-}
-
 pub def clearJitCaches(): Void = {
     metalClearJitCache();
-    match tryGetCudaJitActor() {
-        Some(a) -> actorAsk(a, (st: CudaJitState) -> clearCudaJitState(st)),
-        None -> (),
-    }
+    cudaClearJitCache()
 }
 
 // ============================================================================
@@ -444,34 +394,6 @@ def executeTraceCpu(tr: JitTrace, outId: Int, out: Tensor): Void = {
     }
 }
 
-def runCudaJitDispatch(
-    dev: Int,
-    kfn: Ptr,
-    inAddrs: ImmArray Int64,
-    nIn: Int,
-    outAddr: Int64,
-    scArr: ImmArray Float32,
-    nSc: Int,
-    nElem: Int
-): Bool = {
-    cudaJitLaunchReset();
-    let ii = cellNew(0);
-    while (cellGet(ii) < nIn) {
-        cudaJitLaunchPushInAddr(immArrayGet(inAddrs, cellGet(ii)));
-        cellSet(ii, cellGet(ii) + 1)
-    };
-    let ss = cellNew(0);
-    while (cellGet(ss) < nSc) {
-        cudaJitLaunchPushSc(immArrayGet(scArr, cellGet(ss)));
-        cellSet(ss, cellGet(ss) + 1)
-    };
-    let ok = cudaJitLaunchRunAddr(dev, kfn, outAddr, nElem);
-    // Synchronize before returning so the kernel never outlives either its
-    // cached CUmodule (if `clearJitCaches` runs next) or caller-rooted buffers.
-    cudaSync(dev);
-    ok
-}
-
 def tryExecuteTrace(tr: JitTrace, symOut: Tensor): Option Tensor = {
     if (isCuda(symOut.device)) {
         let out = allocTensorOn(symOut.shape, symOut.device);
@@ -479,82 +401,34 @@ def tryExecuteTrace(tr: JitTrace, symOut: Tensor): Option Tensor = {
         else {
             let dev = devId(symOut.device);
             let sig = intToStr(dev) + ":" + buildTraceSignature(tr, symOut.irId);
-            let nIn = vecLen(tr.inputs);
-            let inMut = arrayNew(if (nIn > 0) nIn else 1, intToI64(0));
+            let inBufs = vecNew();
             let i0 = cellNew(0);
-            while (cellGet(i0) < nIn) {
-                let idx = cellGet(i0);
-                match vecGet(tr.inputs, idx) {
-                    Some(t) -> arraySet(inMut, idx, cudaForeignPtrAddr(t.buf)),
+            while (cellGet(i0) < vecLen(tr.inputs)) {
+                match vecGet(tr.inputs, cellGet(i0)) {
+                    Some(t) -> vecPush(inBufs, t.buf),
                     None -> (),
                 };
-                cellSet(i0, idx + 1)
+                cellSet(i0, cellGet(i0) + 1)
             };
-            let inAddrs = arrayFreeze(inMut);
-            let outAddr = cudaForeignPtrAddr(out.buf);
-            let nSc = vecLen(tr.scalars);
-            let scMut = arrayNew(if (nSc > 0) nSc else 1, floatToF32(0.0));
-            let s0 = cellNew(0);
-            while (cellGet(s0) < nSc) {
-                let idx = cellGet(s0);
-                match vecGet(tr.scalars, idx) {
-                    Some(v) -> arraySet(scMut, idx, v),
-                    None -> (),
-                };
-                cellSet(s0, idx + 1)
-            };
-            let scArr = arrayFreeze(scMut);
-            let nElem = out.numel;
-            let cudaActor = getCudaJitActor();
-            // Fast path: lookup & dispatch inside CudaJitActor before generating CUDA source.
-            let hitRes = actorAsk(cudaActor, (st: CudaJitState) ->
-                match mapGet(st.cudaKernels, sig) {
-                    Some(cached) -> match ptrFromInt(cached) {
-                        Some(kfn) -> Some(runCudaJitDispatch(dev, kfn, inAddrs, nIn, outAddr, scArr, nSc, nElem)),
-                        None -> None,
-                    },
-                    None -> None,
-                }
-            );
-            let ok = match hitRes {
+            match cudaJitTryDispatch(dev, sig, inBufs, out.buf, tr.scalars, out.numel) {
                 Some(ranOk) -> {
-                    if (ranOk) { let _ = atomicAdd(gJitCacheHits, 1); () } else ();
-                    ranOk
+                    if (ranOk) {
+                        let _ = atomicAdd(gJitCacheHits, 1);
+                        Some(out)
+                    } else None
                 },
                 None -> {
                     let src = emitCudaKernel(tr, symOut.irId);
-                    let (ranOk, didCompile) = actorAsk(cudaActor, (st: CudaJitState) ->
-                        match mapGet(st.cudaKernels, sig) {
-                            Some(cached) -> match ptrFromInt(cached) {
-                                Some(kfn) -> (runCudaJitDispatch(dev, kfn, inAddrs, nIn, outAddr, scArr, nSc, nElem), false),
-                                None -> (false, false),
-                            },
-                            None -> {
-                                if (cellGet(st.cudaCount) >= gJitCacheMaxEntries) {
-                                    clearCudaJitState(st)
-                                } else ();
-                                match cudaJitCompile(dev, src, "k_jit") {
-                                    Some(compiled) -> {
-                                        let addr = ptrToInt(compiled);
-                                        mapInsert(st.cudaKernels, sig, addr);
-                                        cellSet(st.cudaCount, cellGet(st.cudaCount) + 1);
-                                        (runCudaJitDispatch(dev, compiled, inAddrs, nIn, outAddr, scArr, nSc, nElem), true)
-                                    },
-                                    None -> (false, false),
-                                }
-                            },
-                        }
+                    let (ranOk, didCompile) = cudaJitCompileAndDispatch(
+                        dev, sig, src, "k_jit", inBufs, out.buf, tr.scalars, out.numel, gJitCacheMaxEntries
                     );
                     if (ranOk) {
                         if (didCompile) { let _ = atomicAdd(gJitCompileCount, 1); () }
-                        else { let _ = atomicAdd(gJitCacheHits, 1); () }
-                    } else ();
-                    ranOk
+                        else { let _ = atomicAdd(gJitCacheHits, 1); () };
+                        Some(out)
+                    } else None
                 },
-            };
-            // Keep input/output ForeignPtrs rooted on stack until synchronous dispatch completes.
-            let _ = vecLen(tr.inputs);
-            if (ok) Some(out) else None
+            }
         }
     } else if (isMetal(symOut.device)) {
         let out = allocTensorOn(symOut.shape, symOut.device);
