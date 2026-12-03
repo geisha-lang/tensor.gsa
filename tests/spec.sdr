@@ -1,9 +1,9 @@
-// End-to-end verification suite for `tensor.gsa` (`tests/spec.gsa`):
+// End-to-end verification suite for `tensor.sdr` (`tests/spec.sdr`):
 // 1. Broadcasting arithmetic (+, -, *, /) + finite-difference gradient check
 // 2. Universal ops: unary math, LayerNorm, L2Norm, LogSumExp, CrossEntropyIgnore, slice/chunk/cat/pad/sumAxis
 // 3. Analytic vs finite-difference gradient check (Linear + RMSNorm + SiLU + CrossEntropy)
 // 4. Mini Llama-style CausalLM training with AdamW & Muon
-// 5. Pure-Geisha Safetensors + HuggingFace `config.json` roundtrip & key parity
+// 5. Pure-Sidra Safetensors + HuggingFace `config.json` roundtrip & key parity
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -113,7 +113,9 @@ def testBroadcasting(): Result Void String = {
     let b = fromList([3], [0.1, -0.2, 0.3]);
     let net = BcastNet { scaleRow: sr, scaleCol: sc, bias: b };
     let lossFn = (m: BcastNet) -> {
-        let y = (x * m.scaleCol + m.bias) * m.scaleRow;
+        let t1: Tensor = x * m.scaleCol;
+        let t2: Tensor = t1 + m.bias;
+        let y: Tensor = t2 * m.scaleRow;
         meanAll(square(y))
     };
     let (_, grads) = valueAndGrad(net, lossFn);
@@ -141,7 +143,9 @@ def testBroadcasting(): Result Void String = {
     let mid = fromList([2, 1, 2], [0.5, -0.5, 1.0, 2.0]);
     let col3 = fromList([2, 3, 1], [1.0, 0.5, 2.0, -1.0, 1.0, 0.5]);
     let bias3 = fromList([2], [0.25, -0.25]);
-    let midDiff = (x3 - mid) * col3 + bias3;
+    let midDiff1: Tensor = x3 - mid;
+    let midDiff2: Tensor = midDiff1 * col3;
+    let midDiff: Tensor = midDiff2 + bias3;
     // (0,1,0): (3.0 - 0.5)*0.5 + 0.25 = 1.5; (1,2,1): (3.0 - 2.0)*0.5 - 0.25 = 0.25
     let _ = assertTrue("bcast_3d_mid_val", absF(getAt(midDiff, 2) - 1.5) < 1.0e-5 && absF(getAt(midDiff, 11) - 0.25) < 1.0e-5)?;
     // Symmetric reverse order: `[2, 1, 2] - [2, 3, 2]` and `[1] + [2, 3, 2]`
@@ -153,7 +157,9 @@ def testBroadcasting(): Result Void String = {
     // 3D mid-axis + outer-inner backward gradcheck + sumAxis backward (axis 0, 1, 2)
     let net3 = BcastNet { scaleRow: bias3, scaleCol: col3, bias: mid };
     let loss3 = (m: BcastNet) -> {
-        let h = (x3 - m.bias) * m.scaleCol + m.scaleRow;
+        let h1: Tensor = x3 - m.bias;
+        let h2: Tensor = h1 * m.scaleCol;
+        let h: Tensor = h2 + m.scaleRow;
         let s1 = sumAxis(h, 1, true);
         let s2 = sumAxis(h, 2, false);
         meanAll(square(s1)) + meanAll(square(s2))
@@ -167,7 +173,7 @@ def testBroadcasting(): Result Void String = {
     // 4D general odometer broadcast fallback: `[2, 1, 3, 2] + [1, 2, 1, 2]` -> `[2, 2, 3, 2]`
     let a4 = fromList([2, 1, 3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
     let b4 = fromList([1, 2, 1, 2], [10.0, 20.0, 30.0, 40.0]);
-    let c4 = a4 + b4;
+    let c4: Tensor = a4 + b4;
     // (1, 1, 2, 1) -> idx ((1*2+1)*3+2)*2+1 = 23 -> a4[1,0,2,1]=12 + b4[0,1,0,1]=40 = 52
     let _ = assertTrue("bcast_4d_odometer", shapeEq(c4.shape, [2, 2, 3, 2]) && absF(getAt(c4, 0) - 11.0) < 1.0e-5 && absF(getAt(c4, 23) - 52.0) < 1.0e-5)?;
     Ok(())
@@ -333,7 +339,7 @@ def testSafetensorsRoundtrip(trained: CausalLM): Result Void String = {
     Ok(())
 }
 
-// 6. Pure-Geisha Apple Metal + MPS GPU parity & training test
+// 6. Pure-Sidra Apple Metal + MPS GPU parity & training test
 def testMetalGpu(): Result Void String =
     if (!metalAvailable()) Ok(())
     else {
@@ -395,7 +401,7 @@ def testJitAndCheckpoint(): Result Void String = {
     // Test CPU single-pass fused JIT parity
     let xC = randnOn([32, 16], intToI64(101), 0.5, Cpu);
     let yC = randnOn([32, 16], intToI64(202), 0.5, Cpu);
-    let eagerC = silu(scale(xC, 0.75) + yC) * yC;
+    let eagerC: Tensor = silu(scale(xC, 0.75) + yC) * yC;
     let fusedC = jit2(xC, yC, (a, b) -> silu(scale(a, 0.75) + b) * b);
     let _ = assertTrue("jit_cpu_parity", l2NormFloat(fusedC - eagerC) < 1.0e-5)?;
 
@@ -1279,7 +1285,7 @@ def runAll(): Result Void String = {
 }
 
 def main(): Void = match runAll() {
-    Ok(_) -> printLn("PASS [tensor.gsa]: broadcast + ops + gradcheck + AdamW + Muon + HF safetensors + Metal/MPS + JIT fusion + checkpoint"),
+    Ok(_) -> printLn("PASS [tensor.sdr]: broadcast + ops + gradcheck + AdamW + Muon + HF safetensors + Metal/MPS + JIT fusion + checkpoint"),
     Err(msg) -> {
         eprintLn(msg);
         exit(1)

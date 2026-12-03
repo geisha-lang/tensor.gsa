@@ -1,4 +1,4 @@
-// Pure-Geisha Apple Metal + MetalPerformanceShaders (MPS) GPU backend (`tensor.metal`).
+// Pure-Sidra Apple Metal + MetalPerformanceShaders (MPS) GPU backend (`tensor.metal`).
 // ZERO lines of C or Objective-C! Calls `MTLCreateSystemDefaultDevice`, `MPSMatrixMultiplication`,
 // and runtime-compiled MSL compute shaders directly via ARM64 `objc_msgSend`.
 //
@@ -351,7 +351,7 @@ pub def metalAvailable(): Bool =
         None -> false,
     })
 
-// Expose raw MTLDevice / MTLCommandQueue so sibling libraries (e.g. kernel.gsa)
+// Expose raw MTLDevice / MTLCommandQueue so sibling libraries (e.g. kernel.sdr)
 // can share one FIFO Metal command queue without CPU sync stalls.
 pub def metalRawDevice(): Option Ptr = {
     let addrOpt = actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
