@@ -1178,6 +1178,41 @@ def testRound2AstraRegressions(): Result Void String = {
         Ok((_, g)) -> absF(item(g.x) - 5.0) < 1.0e-5 && absF(item(g.w)) < 1.0e-5,
         Err(_) -> false,
     })?;
+
+    // 9. Round 4 Astra probes:
+    // (a) `checkpoint` closure with ops purely on `detach(w)` (`mul(u, square(detach(w)))`) detects w mutation
+    let ckDetachSq = tryValueAndGrad(
+        OpsNet { x: fromList([1], [3.0]), w: fromList([1], [5.0]), b: fromList([1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> mul(u, square(detach(m.w))));
+            axpyInPlace(1.0, m.w, m.w);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_inplace_square_detached_w_detected", match ckDetachSq { Err(_) -> true, Ok(_) -> false })?;
+
+    // (b) Local `axpyInPlace` on symbolic intermediate inside `jit2` shares materialized storage (sum = 5.0)
+    let jitInPlaceRes = jit2(fromList([1], [1.0]), fromList([2], [2.0, 3.0]), (header, payload) -> {
+        let width = square(header);
+        axpyInPlace(1.0, ones([1]), width);
+        let k = floatToInt(item(width));
+        sumAll(fromImmArray([k], toImmArray(payload)))
+    });
+    let _ = assertTrue("jit2_local_inplace_materialize_parity", absF(item(jitInPlaceRes) - 5.0) < 1.0e-5)?;
+
+    // (c) Backend-exact numerical parity on `exp(100.0)` inside `jit2` host read (no +Inf divergence vs cpuUnaryFwd)
+    let jitExpParity = jit2(fromList([1], [100.0]), fromList([2], [2.0, 3.0]), (bigX, payload) -> {
+        let e = exp(bigX);
+        let k = if (item(e) < 2.0e38) 2 else 1;
+        sumAll(fromImmArray([k], toImmArray(payload)))
+    });
+    let _ = assertTrue("jit2_exp100_backend_exact_parity", absF(item(jitExpParity) - 5.0) < 1.0e-5)?;
+
+    // (d) Heterogeneous `jit2` where unused shorter input must not OOB-read on fused CPU path
+    let hetJit = jit2(fromList([1], [9.0]), fromList([6], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), (_shortIn, longIn) ->
+        addScalar(scale(addScalar(scale(addScalar(longIn, 1.0), 2.0), 1.0), 1.0), 0.0)
+    );
+    let _ = assertTrue("jit2_heterogeneous_input_no_oob", absF(item(sumAll(hetJit)) - 60.0) < 1.0e-4)?;
     Ok(())
 }
 

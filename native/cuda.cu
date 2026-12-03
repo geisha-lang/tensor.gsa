@@ -135,8 +135,17 @@ void *gs_cu_alloc(int32_t dev_id, int64_t nbytes) {
 }
 
 void gs_cu_zero(int32_t dev_id, void *ptr, int64_t nbytes) {
-    cudaSetDevice(dev_id);
-    if (ptr && nbytes > 0) cudaMemsetAsync(ptr, 0, (size_t)nbytes, 0);
+    int32_t slot = valid_dev_slot(dev_id);
+    if (slot < 0) {
+        fprintf(stderr, "[tensor.cuda] FATAL: invalid CUDA device id %d in cudaZero\n", dev_id);
+        exit(1);
+    }
+    cudaError_t set_err = cudaSetDevice(slot);
+    if (set_err != cudaSuccess) cuda_fatal("cudaSetDevice", slot, set_err);
+    if (ptr && nbytes > 0) {
+        cudaError_t err = cudaMemsetAsync(ptr, 0, (size_t)nbytes, 0);
+        if (err != cudaSuccess) cuda_fatal("cudaMemsetAsync(zero)", slot, err);
+    }
 }
 
 void gs_cu_free(void *ptr) { cu_free_impl(ptr); }
@@ -1303,8 +1312,9 @@ int32_t gs_cu_jit_available(void) {
 }
 
 void *gs_cu_jit_compile(int32_t dev_id, const char *src, const char *fn_name) {
-    if (!ensure_nvrtc_loaded() || !src || !fn_name) return NULL;
-    cudaSetDevice(dev_id);
+    int32_t slot = valid_dev_slot(dev_id);
+    if (slot < 0 || !ensure_nvrtc_loaded() || !src || !fn_name) return NULL;
+    if (cudaSetDevice(slot) != cudaSuccess) return NULL;
     cudaFree(0);
     GsNvrtcProg prog = NULL;
     if (p_nvrtcCreate(&prog, src, "jit.cu", 0, NULL, NULL) != 0) return NULL;

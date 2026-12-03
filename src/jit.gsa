@@ -394,8 +394,22 @@ def executeTraceCpu(tr: JitTrace, outId: Int, out: Tensor): Void = {
     }
 }
 
+def allInputsMatchNumel(tr: JitTrace, targetNumel: Int): Bool = {
+    let ok = cellNew(true);
+    let i = cellNew(0);
+    while (cellGet(i) < vecLen(tr.inputs) && cellGet(ok)) {
+        match vecGet(tr.inputs, cellGet(i)) {
+            Some(t) -> if (t.numel != targetNumel) cellSet(ok, false) else (),
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    cellGet(ok)
+}
+
 def tryExecuteTrace(tr: JitTrace, symOut: Tensor): Option Tensor = {
-    if (isCuda(symOut.device)) {
+    if (!allInputsMatchNumel(tr, symOut.numel)) None
+    else if (isCuda(symOut.device)) {
         let out = allocTensorOn(symOut.shape, symOut.device);
         if (out.numel == 0) Some(out)
         else {

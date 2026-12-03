@@ -8,13 +8,17 @@ use std.sync.{AtomicInt, atomicNew, atomicAdd}
 use sys.gc.tryDeref
 use tensor.backend.{Device, Cpu, Cuda, Metal, devKind, devId, cudaAvailable, autoDevice}
 use tensor.cpu.{
-    cpuFill, cpuCopy, cpuRandn, cpuAxpy, cpuBinopSame, cpuAdamwStep,
+    cpuFill, cpuCopy, cpuRandn, cpuAxpy, cpuBinopSame, cpuUnaryFwd,
+    cpuScale, cpuAddScalar, cpuPowScalarFwd, cpuClampFwd, cpuLeakyReluFwd,
+    cpuAdamwStep,
     cpuF32ToBf16, cpuBf16ToF32, cpuQuantizeFp8E4M3, cpuDequantizeFp8E4M3
 }
-use tensor.metal.{metalAvailable, metalAllocShared, metalSync, metalScaleOrAxpy, metalBinopSame}
+use tensor.metal.{metalAvailable, metalAllocShared, metalSync, metalScaleOrAxpy, metalBinopSame, metalUnaryFwd}
 use tensor.cuda.{
     cudaAllocBuf, cudaAllocBf16, cudaAllocFp8, cudaZero, cudaSync, cudaH2d, cudaD2h, cudaD2d,
-    cudaFill, cudaCopy, cudaRandn, cudaAxpy, cudaBinopSame, cudaAdamwStep,
+    cudaFill, cudaCopy, cudaRandn, cudaAxpy, cudaBinopSame, cudaUnaryFwd,
+    cudaScale, cudaAddScalar, cudaPowScalarFwd, cudaClampFwd, cudaLeakyReluFwd,
+    cudaAdamwStep,
     cudaF32ToBf16, cudaBf16ToF32, cudaQuantizeFp8E4M3, cudaBf16ToFp8E4M3, cudaDequantizeFp8E4M3
 }
 
@@ -73,6 +77,7 @@ pub data JitTrace {
     nodes: Vec IrOp,
     scalars: Vec Float32,
     inputs: Vec Tensor,
+    materialized: Vec (Cell (Option Tensor)),
     aborted: Cell Bool,
 }
 
@@ -83,6 +88,7 @@ pub def beginJitTrace(): JitTrace = {
         nodes: vecNew(),
         scalars: vecNew(),
         inputs: vecNew(),
+        materialized: vecNew(),
         aborted: cellNew(false),
     };
     let gh = gcPin(tr);
@@ -119,59 +125,109 @@ pub def jitPushScalar(tr: JitTrace, v: Float): Int = {
     idx
 }
 
-def evalIrNodeHost(op: IrOp, regs: MutArray Float32, inVals: MutArray Float32, scVals: MutArray Float32): Float32 = {
-    let zero = floatToF32(0.0);
-    let half = floatToF32(0.5);
-    let one = floatToF32(1.0);
-    let gc = floatToF32(0.7978845608);
-    let gk = floatToF32(0.044715);
-    match op {
-        IrInput(s) -> if (s >= 0 && s < arrayLen(inVals)) arrayGet(inVals, s) else zero,
-        IrBin(k, a, b) -> {
-            let va = if (a >= 0 && a < arrayLen(regs)) arrayGet(regs, a) else zero;
-            let vb = if (b >= 0 && b < arrayLen(regs)) arrayGet(regs, b) else zero;
-            if (k == 0) va + vb else if (k == 1) va - vb else if (k == 2) va * vb else va / vb
-        },
-        IrUnary(k, a) -> {
-            let v = if (a >= 0 && a < arrayLen(regs)) arrayGet(regs, a) else zero;
-            if (k == 0) mathExpF32(v)
-            else if (k == 1) mathLogF32(v)
-            else if (k == 2) mathSqrtF32(v)
-            else if (k == 3) one / mathSqrtF32(v)
-            else if (k == 4) mathAbsF32(v)
-            else if (k == 5) v * v
-            else if (k == 6) mathTanhF32(v)
-            else if (k == 7) one / (one + mathExpF32(zero - v))
-            else if (k == 8) (if (v >= zero) mathFloorF32(v + half) else mathCeilF32(v - half))
-            else if (k == 9) v / (one + mathExpF32(zero - v))
-            else if (k == 10) half * v * (one + mathTanhF32(gc * (v + gk * v * v * v)))
-            else (if (v > zero) v else zero)
-        },
-        IrScale(a, s) ->
-            (if (a >= 0 && a < arrayLen(regs)) arrayGet(regs, a) else zero) *
-            (if (s >= 0 && s < arrayLen(scVals)) arrayGet(scVals, s) else zero),
-        IrAddScalar(a, s) ->
-            (if (a >= 0 && a < arrayLen(regs)) arrayGet(regs, a) else zero) +
-            (if (s >= 0 && s < arrayLen(scVals)) arrayGet(scVals, s) else zero),
-        IrPowScalar(a, s) -> mathPowF32(
-            if (a >= 0 && a < arrayLen(regs)) arrayGet(regs, a) else zero,
-            if (s >= 0 && s < arrayLen(scVals)) arrayGet(scVals, s) else zero
-        ),
-        IrClamp(a, lo, hi) -> {
-            let v = if (a >= 0 && a < arrayLen(regs)) arrayGet(regs, a) else zero;
-            let l = if (lo >= 0 && lo < arrayLen(scVals)) arrayGet(scVals, lo) else zero;
-            let h = if (hi >= 0 && hi < arrayLen(scVals)) arrayGet(scVals, hi) else zero;
-            if (v < l) l else if (v > h) h else v
-        },
-        IrLeakyRelu(a, s) -> {
-            let v = if (a >= 0 && a < arrayLen(regs)) arrayGet(regs, a) else zero;
-            if (v > zero) v else (if (s >= 0 && s < arrayLen(scVals)) arrayGet(scVals, s) else zero) * v
-        },
-    }
+def getTraceScalar(tr: JitTrace, idx: Int): Float32 = match vecGet(tr.scalars, idx) {
+    Some(v) -> v,
+    None -> floatToF32(0.0),
 }
 
+// Replay a traced IR node using the exact same backend kernels as eager execution
+// (bit-for-bit identical on CPU/Metal/CUDA) and cache the materialized Tensor in
+// `tr.materialized[nid]` so in-place writes (e.g. `axpyInPlace`) and subsequent reads
+// share the exact same materialized buffer without mutating caller inputs.
+def materializeNode(tr: JitTrace, nid: Int): Tensor =
+    match vecGet(tr.materialized, nid) {
+        Some(slotCell) -> match cellGet(slotCell) {
+            Some(cached) -> cached,
+            None -> {
+                let res: Tensor = match vecGet(tr.nodes, nid) {
+                    Some(IrInput(slot)) -> match vecGet(tr.inputs, slot) {
+                        Some(inp) -> cloneTensor(inp),
+                        None -> zerosOn([0], Cpu),
+                    },
+                    Some(IrBin(op, a, b)) -> {
+                        let ma: Tensor = materializeNode(tr, a);
+                        let mb: Tensor = materializeNode(tr, b);
+                        let out: Tensor = allocTensorOn(ma.shape, ma.device);
+                        if (out.numel > 0) {
+                            if (isCuda(ma.device)) cudaBinopSame(devId(ma.device), op, ma.buf, mb.buf, out.buf, ma.numel)
+                            else if (isMetal(ma.device)) metalBinopSame(op, ma.gpuBuf, mb.gpuBuf, out.gpuBuf, ma.numel)
+                            else cpuBinopSame(op, ma.buf, mb.buf, out.buf, ma.numel)
+                        } else ();
+                        out
+                    },
+                    Some(IrUnary(op, a)) -> {
+                        let ma: Tensor = materializeNode(tr, a);
+                        let out: Tensor = allocTensorOn(ma.shape, ma.device);
+                        if (out.numel > 0) {
+                            if (isCuda(ma.device)) cudaUnaryFwd(devId(ma.device), op, ma.buf, out.buf, ma.numel)
+                            else if (isMetal(ma.device)) metalUnaryFwd(op, ma.gpuBuf, out.gpuBuf, ma.numel)
+                            else cpuUnaryFwd(op, ma.buf, out.buf, ma.numel)
+                        } else ();
+                        out
+                    },
+                    Some(IrScale(a, sIdx)) -> {
+                        let ma: Tensor = materializeNode(tr, a);
+                        let sc = getTraceScalar(tr, sIdx);
+                        let out: Tensor = allocTensorOn(ma.shape, ma.device);
+                        if (out.numel > 0) {
+                            if (isCuda(ma.device)) cudaScale(devId(ma.device), ma.buf, sc, out.buf, ma.numel)
+                            else if (isMetal(ma.device)) metalScaleOrAxpy("k_scale", ma.gpuBuf, out.gpuBuf, sc, ma.numel)
+                            else cpuScale(ma.buf, sc, out.buf, ma.numel)
+                        } else ();
+                        out
+                    },
+                    Some(IrAddScalar(a, sIdx)) -> {
+                        let ma: Tensor = materializeNode(tr, a);
+                        let sc = getTraceScalar(tr, sIdx);
+                        let out: Tensor = allocTensorOn(ma.shape, ma.device);
+                        if (out.numel > 0) {
+                            if (isCuda(ma.device)) cudaAddScalar(devId(ma.device), ma.buf, sc, out.buf, ma.numel)
+                            else { syncDevice(ma.device); cpuAddScalar(ma.buf, sc, out.buf, ma.numel) }
+                        } else ();
+                        out
+                    },
+                    Some(IrPowScalar(a, sIdx)) -> {
+                        let ma: Tensor = materializeNode(tr, a);
+                        let sc = getTraceScalar(tr, sIdx);
+                        let out: Tensor = allocTensorOn(ma.shape, ma.device);
+                        if (out.numel > 0) {
+                            if (isCuda(ma.device)) cudaPowScalarFwd(devId(ma.device), ma.buf, sc, out.buf, ma.numel)
+                            else { syncDevice(ma.device); cpuPowScalarFwd(ma.buf, sc, out.buf, ma.numel) }
+                        } else ();
+                        out
+                    },
+                    Some(IrClamp(a, loIdx, hiIdx)) -> {
+                        let ma: Tensor = materializeNode(tr, a);
+                        let lo = getTraceScalar(tr, loIdx);
+                        let hi = getTraceScalar(tr, hiIdx);
+                        let out: Tensor = allocTensorOn(ma.shape, ma.device);
+                        if (out.numel > 0) {
+                            if (isCuda(ma.device)) cudaClampFwd(devId(ma.device), ma.buf, lo, hi, out.buf, ma.numel)
+                            else { syncDevice(ma.device); cpuClampFwd(ma.buf, lo, hi, out.buf, ma.numel) }
+                        } else ();
+                        out
+                    },
+                    Some(IrLeakyRelu(a, sIdx)) -> {
+                        let ma: Tensor = materializeNode(tr, a);
+                        let sc = getTraceScalar(tr, sIdx);
+                        let out: Tensor = allocTensorOn(ma.shape, ma.device);
+                        if (out.numel > 0) {
+                            if (isCuda(ma.device)) cudaLeakyReluFwd(devId(ma.device), ma.buf, sc, out.buf, ma.numel)
+                            else { syncDevice(ma.device); cpuLeakyReluFwd(ma.buf, sc, out.buf, ma.numel) }
+                        } else ();
+                        out
+                    },
+                    None -> zerosOn([0], Cpu),
+                };
+                cellSet(slotCell, Some(res));
+                res
+            },
+        },
+        None -> zerosOn([0], Cpu),
+    }
+
 /// If `t` is a symbolic JIT trace tensor, abort its trace and materialize its exact real
-/// value from `tr.inputs`/`tr.nodes`/`tr.scalars` so user callbacks never observe fake zeros.
+/// value via the actual backend kernels (cached per trace node for in-place write consistency).
 pub def materializeSymbolic(t: Tensor): Tensor =
     if (!t.isSymbolic) t
     else match resolveJitTrace(t) {
@@ -179,88 +235,16 @@ pub def materializeSymbolic(t: Tensor): Tensor =
         Some(tr) -> {
             cellSet(tr.aborted, true);
             let nid = t.symNodeId;
-            let nNodes = vecLen(tr.nodes);
-            if (nid < 0 || nid >= nNodes) zerosOn(t.shape, t.device)
-            else match vecGet(tr.nodes, nid) {
-                Some(IrInput(slot)) -> match vecGet(tr.inputs, slot) {
-                    Some(inp) ->
-                        if (shapeEq(inp.shape, t.shape)) inp
-                        else Tensor {
-                            buf: inp.buf, gpuBuf: inp.gpuBuf, shape: t.shape, numel: t.numel,
-                            device: inp.device, nodeId: -1, irId: -1, symNodeId: -1,
-                            verNodeId: inp.verNodeId, version: inp.version, isSymbolic: false,
-                            tapeRef: None, verTapeRef: inp.verTapeRef, jitRef: None,
-                        },
-                    None -> zerosOn(t.shape, t.device),
-                },
-                _ -> {
-                    let nEval = nid + 1;
-                    let nIn = vecLen(tr.inputs);
-                    let nSc = vecLen(tr.scalars);
-                    let hostIns: Vec Tensor = vecNew();
-                    let ii = cellNew(0);
-                    while (cellGet(ii) < nIn) {
-                        match vecGet(tr.inputs, cellGet(ii)) {
-                            Some(inp) -> {
-                                let hi = if (isCuda(inp.device)) toDevice(inp, Cpu)
-                                         else { syncDevice(inp.device); inp };
-                                vecPush(hostIns, hi)
-                            },
-                            None -> (),
-                        };
-                        cellSet(ii, cellGet(ii) + 1)
-                    };
-                    let nodesArr = arrayNew(if (nEval > 0) nEval else 1, IrInput(0));
-                    let ni = cellNew(0);
-                    while (cellGet(ni) < nEval) {
-                        match vecGet(tr.nodes, cellGet(ni)) {
-                            Some(op) -> arraySet(nodesArr, cellGet(ni), op),
-                            None -> (),
-                        };
-                        cellSet(ni, cellGet(ni) + 1)
-                    };
-                    let scVals = arrayNew(if (nSc > 0) nSc else 1, floatToF32(0.0));
-                    let si = cellNew(0);
-                    while (cellGet(si) < nSc) {
-                        match vecGet(tr.scalars, cellGet(si)) {
-                            Some(v) -> arraySet(scVals, cellGet(si), v),
-                            None -> (),
-                        };
-                        cellSet(si, cellGet(si) + 1)
-                    };
-                    let regs = arrayNew(if (nEval > 0) nEval else 1, floatToF32(0.0));
-                    let inVals = arrayNew(if (nIn > 0) nIn else 1, floatToF32(0.0));
-                    let hostOut: Tensor = allocTensorOn(t.shape, Cpu);
-                    withForeignPtr(hostOut.buf, (po) -> {
-                        let e = cellNew(0);
-                        while (cellGet(e) < hostOut.numel) {
-                            let eIdx = cellGet(e);
-                            let off = eIdx * 4;
-                            let k = cellNew(0);
-                            while (cellGet(k) < nIn) {
-                                match vecGet(hostIns, cellGet(k)) {
-                                    Some(hi) -> {
-                                        let v = if (eIdx < hi.numel) {
-                                            withForeignPtr(hi.buf, (pi) -> scopedPtrReadF32Le(pi, off))
-                                        } else floatToF32(0.0);
-                                        arraySet(inVals, cellGet(k), v)
-                                    },
-                                    None -> (),
-                                };
-                                cellSet(k, cellGet(k) + 1)
-                            };
-                            let j = cellNew(0);
-                            while (cellGet(j) < nEval) {
-                                let jIdx = cellGet(j);
-                                arraySet(regs, jIdx, evalIrNodeHost(arrayGet(nodesArr, jIdx), regs, inVals, scVals));
-                                cellSet(j, jIdx + 1)
-                            };
-                            scopedPtrWriteF32Le(po, off, arrayGet(regs, nid));
-                            cellSet(e, eIdx + 1)
-                        }
-                    });
-                    if (t.device == Cpu) hostOut else toDevice(hostOut, t.device)
-                },
+            if (nid < 0 || nid >= vecLen(tr.nodes)) zerosOn(t.shape, t.device)
+            else {
+                let m = materializeNode(tr, nid);
+                if (shapeEq(m.shape, t.shape)) m
+                else Tensor {
+                    buf: m.buf, gpuBuf: m.gpuBuf, shape: t.shape, numel: t.numel,
+                    device: m.device, nodeId: -1, irId: -1, symNodeId: -1,
+                    verNodeId: m.verNodeId, version: m.version, isSymbolic: false,
+                    tapeRef: None, verTapeRef: m.verTapeRef, jitRef: None,
+                }
             }
         },
     }
@@ -268,6 +252,7 @@ pub def materializeSymbolic(t: Tensor): Tensor =
 pub def jitRecordNode(tr: JitTrace, op: IrOp, sh: List Int, dev: Device): Tensor = {
     let id = vecLen(tr.nodes);
     vecPush(tr.nodes, op);
+    vecPush(tr.materialized, cellNew(None));
     Tensor {
         buf: foreignPtrAlloc(intToI64(4)),
         gpuBuf: None,
@@ -291,6 +276,7 @@ pub def jitStampInput(tr: JitTrace, t: Tensor): Tensor = {
     vecPush(tr.inputs, t);
     let id = vecLen(tr.nodes);
     vecPush(tr.nodes, IrInput(slot));
+    vecPush(tr.materialized, cellNew(None));
     Tensor {
         buf: t.buf,
         gpuBuf: t.gpuBuf,
@@ -813,18 +799,17 @@ pub def toList(t0: Tensor): List Float = {
     }
 }
 
-pub def axpyInPlace(alpha: Float, x0: Tensor, y0: Tensor): Void =
-    if (abortIfSymbolic(y0)) ()
-    else {
-        let x = materializeSymbolic(x0);
-        checkTapeReadVersion(x);
-        cellSet(y0.version, cellGet(y0.version) + 1);
-        match y0.device {
-            Cuda(id) -> cudaAxpy(id, floatToF32(alpha), x.buf, y0.buf, y0.numel),
-            Metal(_) -> metalScaleOrAxpy("k_axpy", x.gpuBuf, y0.gpuBuf, floatToF32(alpha), y0.numel),
-            _ -> cpuAxpy(floatToF32(alpha), x.buf, y0.buf, y0.numel),
-        }
+pub def axpyInPlace(alpha: Float, x0: Tensor, y0: Tensor): Void = {
+    let x = materializeSymbolic(x0);
+    let y = materializeSymbolic(y0);
+    checkTapeReadVersion(x);
+    cellSet(y.version, cellGet(y.version) + 1);
+    match y.device {
+        Cuda(id) -> cudaAxpy(id, floatToF32(alpha), x.buf, y.buf, y.numel),
+        Metal(_) -> metalScaleOrAxpy("k_axpy", x.gpuBuf, y.gpuBuf, floatToF32(alpha), y.numel),
+        _ -> cpuAxpy(floatToF32(alpha), x.buf, y.buf, y.numel),
     }
+}
 
 pub def cloneTensor(t0: Tensor): Tensor = {
     let t = materializeSymbolic(t0);
@@ -1073,7 +1058,19 @@ def zipBoundGrads(tp: Tape, ids: List Int, grads: List Tensor): List (Int, Tenso
 /// Register a custom VJP node on the innermost active tape among `inputs`.
 /// `bwdFn` receives the upstream gradient and returns positional gradients matching `inputs` 1-to-1;
 /// inputs belonging to ended or outer/foreign tapes are automatically treated as constants w.r.t. this tape.
-pub def customVjp(inputs: List Tensor, out: Tensor, bwdFn: Tensor -> List Tensor): Tensor =
+pub def customVjp(inputs: List Tensor, out: Tensor, bwdFn: Tensor -> List Tensor): Tensor = {
+    // Always verify storage versions of all inputs (including detached outer-tape aliases
+    // like `square(detach(w))` where no input is active on a tape) before branching on tape presence.
+    let cv = cellNew(inputs);
+    while (match cellGet(cv) { Nil -> false, _ -> true }) {
+        match cellGet(cv) {
+            Cons(inp, rest) -> {
+                checkTapeReadVersion(inp);
+                cellSet(cv, rest)
+            },
+            Nil -> (),
+        }
+    };
     match findActiveTape(inputs) {
         None -> out,
         Some(tp) -> {
@@ -1083,9 +1080,6 @@ pub def customVjp(inputs: List Tensor, out: Tensor, bwdFn: Tensor -> List Tensor
             while (match cellGet(cur) { Nil -> false, _ -> true }) {
                 match cellGet(cur) {
                     Cons(inp, rest) -> {
-                        // Verify any storage alias (including detached outer-tape tensors)
-                        // has not been mutated in-place during checkpoint recomputation.
-                        checkTapeReadVersion(inp);
                         let boundId = if (inp.nodeId < 0) -1 else match resolveRawTape(inp.tapeRef) {
                             None -> -1,
                             Some(rawTp) -> {
@@ -1107,6 +1101,7 @@ pub def customVjp(inputs: List Tensor, out: Tensor, bwdFn: Tensor -> List Tensor
             Tensor { buf: out.buf, gpuBuf: out.gpuBuf, shape: out.shape, numel: out.numel, device: out.device, nodeId: id, irId: -1, symNodeId: -1, verNodeId: id, version: out.version, isSymbolic: false, tapeRef: tref, verTapeRef: tref, jitRef: None }
         },
     }
+}
 
 // Always register a tape node on `tp` (used by `checkpoint` which may capture outer tracked params).
 pub def recordTapeNode(tp: Tape, out: Tensor, bwdFn: Tensor -> List (Int, Tensor)): Tensor = {
