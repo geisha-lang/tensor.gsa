@@ -9,6 +9,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listLen}
 use std.str.{strContains}
+use std.task.{spawn, waitAll}
 use sys.fs.removeFile
 use sys.io.eprintLn
 use sys.proc.exit
@@ -20,6 +21,7 @@ use tensor.tensor.{
     Tensor, Bf16Weight, Fp8Weight, toBf16Weight, bf16WeightFromRawBytes, bf16WeightToTensor,
     toFp8Weight, bf16ToFp8Weight, fp8WeightToTensor, fp8WeightScale,
     fromList, fromI32List, fromI32ListOn, randnOn, zeros, zerosOn, ones, toDevice, getAt, item,
+    toImmArray, fromImmArray,
     shapeProd, shapeEq, normalizeAxis, tryBroadcastShape, broadcastStrides, axpyInPlace
 }
 use tensor.ops.{
@@ -32,7 +34,7 @@ use tensor.ops.{
 }
 use tensor.jit.{jit1, jit2, jitCompileCount, jitCacheHits, checkpoint, clearJitCaches}
 use tensor.ad.{Params, valueAndGrad, tryValueAndGrad, paramCount}
-use tensor.nn.{LMConfig, CausalLM, rngNew, initCausalLM, causalLMFwd}
+use tensor.nn.{LMConfig, CausalLM, rngNew, initLinear, initCausalLM, causalLMFwd}
 use tensor.optim.{
     defaultAdamW, adamwInit, adamwStep,
     defaultMuon, muonInit, muonStep, clipGradNorm, cosineLr
@@ -854,6 +856,105 @@ def testFastUnaryAccuracy(): Result Void String = {
     Ok(())
 }
 
+def runOneParallelTrainJob(seed: Int, xArr: ImmArray Float32, yArr: ImmArray Float32): (Float, ImmArray Float32) = {
+    let x = fromImmArray([8, 6], xArr);
+    let y = fromImmArray([8, 2], yArr);
+    let r0 = rngNew(seed);
+    let (l1, r1) = initLinear(6, 12, true, Cpu, r0);
+    let (l2, _) = initLinear(12, 2, true, Cpu, r1);
+    let netCell = cellNew(OpsNet { x: l1.weight, w: l2.weight, b: match l1.bias { Some(bv) -> bv, None -> zeros([12]) } });
+    let cfg = defaultAdamW(0.05);
+    let stCell = cellNew(adamwInit(cellGet(netCell)));
+    let lastLoss = cellNew(0.0);
+    let step = cellNew(0);
+    while (cellGet(step) < 12) {
+        let cur = cellGet(netCell);
+        let (lv, grads) = valueAndGrad(cur, (m: OpsNet) -> {
+            let h1 = checkpoint(add(matmulNT(x, m.x), m.b), (u) -> silu(u));
+            let pred = matmulNT(h1, m.w);
+            mseLoss(pred, y)
+        });
+        let (nextM, nextSt) = adamwStep(cfg, cellGet(stCell), cur, clipGradNorm(grads, 1.0));
+        cellSet(netCell, nextM);
+        cellSet(stCell, nextSt);
+        cellSet(lastLoss, lv);
+        cellSet(step, cellGet(step) + 1)
+    };
+    let finalM = cellGet(netCell);
+    let _ = jit1(finalM.x, (t) -> addScalar(scale(silu(t), 0.5), 0.1));
+    (cellGet(lastLoss), toImmArray(finalM.w))
+}
+
+def testParallelAutodiff(): Result Void String = {
+    let xArr = toImmArray(randnOn([8, 6], intToI64(4101), 0.5, Cpu));
+    let yArr = toImmArray(randnOn([8, 2], intToI64(4102), 0.5, Cpu));
+
+    // Reference sequential runs for 4 independent seeds
+    let ref0 = runOneParallelTrainJob(101, xArr, yArr);
+    let ref1 = runOneParallelTrainJob(202, xArr, yArr);
+    let ref2 = runOneParallelTrainJob(303, xArr, yArr);
+    let ref3 = runOneParallelTrainJob(404, xArr, yArr);
+
+    // Concurrent `std.task.spawn` runs across worker threads (verifies zero global AD/JIT/Metal taint)
+    let t0 = spawn(() -> runOneParallelTrainJob(101, xArr, yArr));
+    let t1 = spawn(() -> runOneParallelTrainJob(202, xArr, yArr));
+    let t2 = spawn(() -> runOneParallelTrainJob(303, xArr, yArr));
+    let t3 = spawn(() -> runOneParallelTrainJob(404, xArr, yArr));
+    let parRes = waitAll([t0, t1, t2, t3]);
+
+    let checkOne = (name: String, expected: (Float, ImmArray Float32), actual: (Float, ImmArray Float32)) -> {
+        let (el, ew) = expected;
+        let (al, aw) = actual;
+        let n = immArrayLen(ew);
+        let ok = cellNew(absF(el - al) < 1.0e-12 && n == immArrayLen(aw));
+        let i = cellNew(0);
+        while (cellGet(i) < n) {
+            let idx = cellGet(i);
+            if (absF(f32ToFloat(immArrayGet(ew, idx)) - f32ToFloat(immArrayGet(aw, idx))) > 1.0e-6) {
+                cellSet(ok, false)
+            } else ();
+            cellSet(i, idx + 1)
+        };
+        assertTrue(name, cellGet(ok))
+    };
+
+    let _ = match parRes {
+        Cons(p0, Cons(p1, Cons(p2, Cons(p3, Nil)))) -> {
+            let _ = checkOne("parallel_ad_seed_0", ref0, p0)?;
+            let _ = checkOne("parallel_ad_seed_1", ref1, p1)?;
+            let _ = checkOne("parallel_ad_seed_2", ref2, p2)?;
+            checkOne("parallel_ad_seed_3", ref3, p3)
+        },
+        _ -> Err("parallel_ad_result_count"),
+    }?;
+
+    // Also verify concurrent `parTabulate` calling `valueAndGrad`
+    let losses = parTabulate(8, (i) -> {
+        let (lv, _) = runOneParallelTrainJob(500 + i * 17, xArr, yArr);
+        lv
+    });
+    let _ = assertTrue("parallel_ad_tabulate_len", immArrayLen(losses) == 8 && immArrayGet(losses, 0) > 0.0)?;
+
+    // Also verify concurrent Metal actor serialization when Metal is available
+    let _ = (if (metalAvailable()) {
+        let m0 = spawn(() -> {
+            let a = toDevice(fromList([4, 4], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]), Metal(0));
+            let b = toDevice(ones([4, 4]), Metal(0));
+            item(sumAll(matmul(a, b)))
+        });
+        let m1 = spawn(() -> {
+            let a = toDevice(fromList([4, 4], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]), Metal(0));
+            let b = toDevice(ones([4, 4]), Metal(0));
+            item(sumAll(matmul(a, b)))
+        });
+        match waitAll([m0, m1]) {
+            Cons(v0, Cons(v1, Nil)) -> assertTrue("parallel_metal_actor_parity", absF(v0 - 544.0) < 1.0e-2 && absF(v1 - 544.0) < 1.0e-2),
+            _ -> Err("parallel_metal_count"),
+        }
+    } else Ok(()))?;
+    Ok(())
+}
+
 def runAll(): Result Void String = {
     let _ = testBroadcasting()?;
     let _ = testUniversalOps()?;
@@ -868,6 +969,7 @@ def runAll(): Result Void String = {
     let _ = testAstraRegressions()?;
     let _ = testContractRegressions()?;
     let _ = testLowPrecisionWeights()?;
+    let _ = testParallelAutodiff()?;
     Ok(())
 }
 

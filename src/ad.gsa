@@ -7,7 +7,7 @@ use std.list.{listMap, listRev}
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet}
 use tensor.tensor.{
     Tensor, beginTape, endTape, stampLeaf, runBackward,
-    zerosLike, item, clearAdError, takeAdError
+    zerosLike, item, takeAdError
 }
 use tensor.ops.sumSqFloat
 
@@ -138,18 +138,18 @@ instance Params String {
 // ============================================================================
 
 pub def tryValueAndGrad(model, lossFn): forall m. (Params m) => (m, m -> Tensor) -> Result (Float, m) String = {
-    clearAdError();
     let tp = beginTape();
     let tracked = mapParams((t) -> stampLeaf(tp, t), model);
     let loss: Tensor = lossFn(tracked);
     if (loss.numel != 1) {
-        endTape();
+        endTape(tp);
         Err("valueAndGrad requires a scalar loss (numel == 1)")
     } else {
         let lossVal = item(loss);
         let gradVec = runBackward(tp, loss);
-        endTape();
-        match takeAdError() {
+        let errOpt = takeAdError(tp);
+        endTape(tp);
+        match errOpt {
             Some(errMsg) -> Err(errMsg),
             None -> {
                 let grads = mapParams((t: Tensor) -> match vecGet(gradVec, t.nodeId) {

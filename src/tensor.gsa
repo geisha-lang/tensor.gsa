@@ -20,6 +20,8 @@ use tensor.cuda.{
 // Tensor & IntTensor Types
 // ============================================================================
 
+extern noalloc "gc_handle_try_get" def c_gc_handle_try_get(h: Int64): Option Ptr
+
 pub data Tensor {
     buf: ForeignPtr,
     gpuBuf: Option ForeignPtr,
@@ -29,6 +31,8 @@ pub data Tensor {
     nodeId: Int,
     irId: Int,
     version: Cell Int,
+    tapeHandle: Int64,
+    jitHandle: Int64,
 }
 
 // ============================================================================
@@ -47,28 +51,44 @@ pub data IrOp {
 }
 
 pub data JitTrace {
+    pin: Cell (Option (GCHandle JitTrace)),
+    handleRaw: Cell Int64,
     nodes: Vec IrOp,
     scalars: Vec Float32,
     inputs: Vec Tensor,
     aborted: Cell Bool,
 }
 
-def activeJitCell: Cell (Option JitTrace) = cellNew(None)
-
 pub def beginJitTrace(): JitTrace = {
-    let tr = JitTrace { nodes: vecNew(), scalars: vecNew(), inputs: vecNew(), aborted: cellNew(false) };
-    cellSet(activeJitCell, Some(tr));
+    let tr = JitTrace {
+        pin: cellNew(None),
+        handleRaw: cellNew(intToI64(0)),
+        nodes: vecNew(),
+        scalars: vecNew(),
+        inputs: vecNew(),
+        aborted: cellNew(false),
+    };
+    let gh = gcPin(tr);
+    cellSet(tr.pin, Some(gh));
+    cellSet(tr.handleRaw, gcHandleRaw(gh));
     tr
 }
 
-pub def endJitTrace(): Void = cellSet(activeJitCell, None)
-
-pub def getActiveJitTrace(): Option JitTrace = cellGet(activeJitCell)
-
-pub def abortActiveJitTrace(): Void = match cellGet(activeJitCell) {
-    Some(tr) -> cellSet(tr.aborted, true),
+pub def endJitTrace(tr: JitTrace): Void = match cellGet(tr.pin) {
+    Some(gh) -> {
+        cellSet(tr.pin, None);
+        cellSet(tr.handleRaw, intToI64(0));
+        gcUnpin(gh)
+    },
     None -> (),
 }
+
+pub def resolveJitTrace(h: Int64): Option JitTrace =
+    if (h == intToI64(0)) None
+    else match c_gc_handle_try_get(h) {
+        None -> None,
+        Some(p) -> Some(__gcUnboxHandlePtr(p)),
+    }
 
 pub def jitPushScalar(tr: JitTrace, v: Float): Int = {
     let idx = vecLen(tr.scalars);
@@ -88,6 +108,8 @@ pub def jitRecordNode(tr: JitTrace, op: IrOp, sh: List Int, dev: Device): Tensor
         nodeId: -1,
         irId: id,
         version: cellNew(0),
+        tapeHandle: intToI64(0),
+        jitHandle: cellGet(tr.handleRaw),
     }
 }
 
@@ -105,6 +127,8 @@ pub def jitStampInput(tr: JitTrace, t: Tensor): Tensor = {
         nodeId: -1,
         irId: id,
         version: t.version,
+        tapeHandle: intToI64(0),
+        jitHandle: cellGet(tr.handleRaw),
     }
 }
 
@@ -288,13 +312,13 @@ pub def allocTensorOn(sh: List Int, dev: Device): Tensor = {
     match dev {
         Metal(_) -> {
             let (cpuView, gpuOwner) = metalAllocShared(nb);
-            Tensor { buf: cpuView, gpuBuf: gpuOwner, shape: sh, numel: n, device: dev, nodeId: -1, irId: -1, version: cellNew(0) }
+            Tensor { buf: cpuView, gpuBuf: gpuOwner, shape: sh, numel: n, device: dev, nodeId: -1, irId: -1, version: cellNew(0), tapeHandle: intToI64(0), jitHandle: intToI64(0) }
         },
         Cuda(id) -> {
             let cbuf = cudaAllocBuf(id, nb);
-            Tensor { buf: cbuf, gpuBuf: None, shape: sh, numel: n, device: dev, nodeId: -1, irId: -1, version: cellNew(0) }
+            Tensor { buf: cbuf, gpuBuf: None, shape: sh, numel: n, device: dev, nodeId: -1, irId: -1, version: cellNew(0), tapeHandle: intToI64(0), jitHandle: intToI64(0) }
         },
-        _ -> Tensor { buf: allocBuf(dev, nb), gpuBuf: None, shape: sh, numel: n, device: dev, nodeId: -1, irId: -1, version: cellNew(0) },
+        _ -> Tensor { buf: allocBuf(dev, nb), gpuBuf: None, shape: sh, numel: n, device: dev, nodeId: -1, irId: -1, version: cellNew(0), tapeHandle: intToI64(0), jitHandle: intToI64(0) },
     }
 }
 
@@ -402,14 +426,14 @@ pub def tensorFromHostBufOn(sh: List Int, hostBuf: ForeignPtr, dev: Device): Ten
         Cuda(id) -> {
             let devBuf = cudaAllocBuf(id, nb);
             cudaH2d(id, devBuf, hostBuf, nb);
-            Tensor { buf: devBuf, gpuBuf: None, shape: sh, numel: n, device: dev, nodeId: -1, irId: -1, version: cellNew(0) }
+            Tensor { buf: devBuf, gpuBuf: None, shape: sh, numel: n, device: dev, nodeId: -1, irId: -1, version: cellNew(0), tapeHandle: intToI64(0), jitHandle: intToI64(0) }
         },
         Metal(_) -> {
             let out = allocTensorOn(sh, dev);
             cpuCopy(out.buf, hostBuf, n);
             out
         },
-        _ -> Tensor { buf: hostBuf, gpuBuf: None, shape: sh, numel: n, device: dev, nodeId: -1, irId: -1, version: cellNew(0) },
+        _ -> Tensor { buf: hostBuf, gpuBuf: None, shape: sh, numel: n, device: dev, nodeId: -1, irId: -1, version: cellNew(0), tapeHandle: intToI64(0), jitHandle: intToI64(0) },
     }
 }
 
@@ -465,12 +489,51 @@ pub def toDevice(t: Tensor, dev: Device): Tensor =
             },
         };
         let tid = t.nodeId;
-        customVjp([tid], out, (g: Tensor) -> [(tid, toDevice(g, srcDev))])
+        customVjp([t], out, (g: Tensor) -> [(tid, toDevice(g, srcDev))])
     }
 
 pub verified def detach(t: Tensor): Tensor
     ensures r -> r.nodeId == -1 && r.irId == -1 && r.numel == t.numel && r.device == t.device
-= Tensor { buf: t.buf, gpuBuf: t.gpuBuf, shape: t.shape, numel: t.numel, device: t.device, nodeId: -1, irId: -1, version: t.version }
+= Tensor { buf: t.buf, gpuBuf: t.gpuBuf, shape: t.shape, numel: t.numel, device: t.device, nodeId: -1, irId: -1, version: t.version, tapeHandle: intToI64(0), jitHandle: intToI64(0) }
+
+/// Export tensor contents as a `Send`-safe immutable `ImmArray Float32`.
+pub def toImmArray(t: Tensor): ImmArray Float32 = match t.device {
+    Cuda(_) -> toImmArray(toDevice(t, Cpu)),
+    _ -> {
+        syncDevice(t.device);
+        let n = t.numel;
+        let arr = arrayNewZeroed(n);
+        withForeignPtr(t.buf, (sp) -> {
+            let i = cellNew(0);
+            while (cellGet(i) < n) {
+                let idx = cellGet(i);
+                arraySet(arr, idx, scopedPtrReadF32Le(sp, idx * 4));
+                cellSet(i, idx + 1)
+            }
+        });
+        arrayFreeze(arr)
+    },
+}
+
+/// Construct a `Tensor` on `dev` from a `Send`-safe `ImmArray Float32`.
+pub def fromImmArrayOn(sh: List Int, arr: ImmArray Float32, dev: Device): Tensor = {
+    let n = shapeProd(sh);
+    let len = immArrayLen(arr);
+    let copyN = if (len < n) len else n;
+    let hostBuf = allocBuf(Cpu, intToI64(n) * intToI64(4));
+    withForeignPtr(hostBuf, (sp) -> {
+        let i = cellNew(0);
+        while (cellGet(i) < copyN) {
+            let idx = cellGet(i);
+            scopedPtrWriteF32Le(sp, idx * 4, immArrayGet(arr, idx));
+            cellSet(i, idx + 1)
+        }
+    });
+    tensorFromHostBufOn(sh, hostBuf, dev)
+}
+
+pub def fromImmArray(sh: List Int, arr: ImmArray Float32): Tensor =
+    fromImmArrayOn(sh, arr, Cpu)
 
 pub def getAt(t: Tensor, idx: Int): Float = match t.device {
     Cuda(_) -> {
@@ -559,76 +622,109 @@ pub data TapeNode {
 }
 
 pub data Tape {
+    pin: Cell (Option (GCHandle Tape)),
+    handleRaw: Cell Int64,
     nodes: Vec TapeNode,
+    recording: Cell Bool,
+    redirect: Cell (Option Tape),
+    adError: Cell (Option String),
 }
 
-def activeTapeCell: Cell (Option Tape) = cellNew(None)
-
 pub def beginTape(): Tape = {
-    let tp = Tape { nodes: vecNew() };
-    cellSet(activeTapeCell, Some(tp));
+    let tp = Tape {
+        pin: cellNew(None),
+        handleRaw: cellNew(intToI64(0)),
+        nodes: vecNew(),
+        recording: cellNew(true),
+        redirect: cellNew(None),
+        adError: cellNew(None),
+    };
+    let gh = gcPin(tp);
+    cellSet(tp.pin, Some(gh));
+    cellSet(tp.handleRaw, gcHandleRaw(gh));
     tp
 }
 
-pub def endTape(): Void = cellSet(activeTapeCell, None)
+pub def endTape(tp: Tape): Void = match cellGet(tp.pin) {
+    Some(gh) -> {
+        cellSet(tp.pin, None);
+        cellSet(tp.handleRaw, intToI64(0));
+        gcUnpin(gh)
+    },
+    None -> (),
+}
 
-pub def getActiveTape(): Option Tape = cellGet(activeTapeCell)
-pub def setActiveTape(t: Option Tape): Void = cellSet(activeTapeCell, t)
+pub def resolveTape(h: Int64): Option Tape =
+    if (h == intToI64(0)) None
+    else match c_gc_handle_try_get(h) {
+        None -> None,
+        Some(p) -> {
+            let tp0: Tape = __gcUnboxHandlePtr(p);
+            let cur = cellNew(tp0);
+            let cont = cellNew(true);
+            while (cellGet(cont)) {
+                match cellGet((cellGet(cur)).redirect) {
+                    Some(nextTp) -> cellSet(cur, nextTp),
+                    None -> cellSet(cont, false),
+                }
+            };
+            let resolved = cellGet(cur);
+            if (cellGet(resolved.recording)) Some(resolved) else None
+        },
+    }
 
-def gAdErrorCell: Cell (Option String) = cellNew(None)
+pub def findActiveTape(inputs: List Tensor): Option Tape = match inputs {
+    Nil -> None,
+    Cons(t, rest) ->
+        if (t.nodeId >= 0) {
+            match resolveTape(t.tapeHandle) {
+                Some(tp) -> Some(tp),
+                None -> findActiveTape(rest),
+            }
+        } else findActiveTape(rest),
+}
 
-pub def clearAdError(): Void = cellSet(gAdErrorCell, None)
-
-pub def recordAdError(msg: String): Void = match cellGet(gAdErrorCell) {
-    None -> cellSet(gAdErrorCell, Some(msg)),
+pub def recordAdError(tp: Tape, msg: String): Void = match cellGet(tp.adError) {
+    None -> cellSet(tp.adError, Some(msg)),
     Some(_) -> (),
 }
 
-pub def takeAdError(): Option String = {
-    let e = cellGet(gAdErrorCell);
-    cellSet(gAdErrorCell, None);
+pub def takeAdError(tp: Tape): Option String = {
+    let e = cellGet(tp.adError);
+    cellSet(tp.adError, None);
     e
 }
 
-pub def checkSavedVersion(t: Tensor, savedVer: Int, opName: String): Void =
-    if (cellGet(t.version) != savedVer)
-        recordAdError("in-place modification of tensor saved for backward in '" + opName + "'")
-    else ()
+pub def checkSavedVersion(tpOpt: Option Tape, t: Tensor, savedVer: Int, opName: String): Void =
+    if (cellGet(t.version) != savedVer) {
+        match tpOpt {
+            Some(tp) -> recordAdError(tp, "in-place modification of tensor saved for backward in '" + opName + "'"),
+            None -> (),
+        }
+    } else ()
 
 pub def stampLeaf(tp: Tape, t: Tensor): Tensor = {
     let id = vecLen(tp.nodes);
     vecPush(tp.nodes, TapeNode { bwd: (_) -> Nil });
-    Tensor { buf: t.buf, gpuBuf: t.gpuBuf, shape: t.shape, numel: t.numel, device: t.device, nodeId: id, irId: -1, version: t.version }
+    Tensor { buf: t.buf, gpuBuf: t.gpuBuf, shape: t.shape, numel: t.numel, device: t.device, nodeId: id, irId: -1, version: t.version, tapeHandle: cellGet(tp.handleRaw), jitHandle: intToI64(0) }
 }
 
-verified def anyTracked(ids: List Int): Bool
-    ensures r -> match ids { Nil -> !r, Cons(i, _) -> (i >= 0) ==> r }
-= match ids {
-    Nil -> false,
-    Cons(i, r) -> if (i >= 0) true else anyTracked(r),
-}
-
-pub def customVjp(inputIds: List Int, out: Tensor, bwdFn: Tensor -> List (Int, Tensor)): Tensor =
-    if (!anyTracked(inputIds)) out
-    else match cellGet(activeTapeCell) {
+pub def customVjp(inputs: List Tensor, out: Tensor, bwdFn: Tensor -> List (Int, Tensor)): Tensor =
+    match findActiveTape(inputs) {
         None -> out,
         Some(tp) -> {
             let id = vecLen(tp.nodes);
             vecPush(tp.nodes, TapeNode { bwd: bwdFn });
-            Tensor { buf: out.buf, gpuBuf: out.gpuBuf, shape: out.shape, numel: out.numel, device: out.device, nodeId: id, irId: -1, version: out.version }
+            Tensor { buf: out.buf, gpuBuf: out.gpuBuf, shape: out.shape, numel: out.numel, device: out.device, nodeId: id, irId: -1, version: out.version, tapeHandle: cellGet(tp.handleRaw), jitHandle: intToI64(0) }
         },
     }
 
-// Always register a tape node on the active tape (used by `checkpoint` which may capture outer tracked params).
-pub def recordTapeNode(out: Tensor, bwdFn: Tensor -> List (Int, Tensor)): Tensor =
-    match cellGet(activeTapeCell) {
-        None -> out,
-        Some(tp) -> {
-            let id = vecLen(tp.nodes);
-            vecPush(tp.nodes, TapeNode { bwd: bwdFn });
-            Tensor { buf: out.buf, gpuBuf: out.gpuBuf, shape: out.shape, numel: out.numel, device: out.device, nodeId: id, irId: -1, version: out.version }
-        },
-    }
+// Always register a tape node on `tp` (used by `checkpoint` which may capture outer tracked params).
+pub def recordTapeNode(tp: Tape, out: Tensor, bwdFn: Tensor -> List (Int, Tensor)): Tensor = {
+    let id = vecLen(tp.nodes);
+    vecPush(tp.nodes, TapeNode { bwd: bwdFn });
+    Tensor { buf: out.buf, gpuBuf: out.gpuBuf, shape: out.shape, numel: out.numel, device: out.device, nodeId: id, irId: -1, version: out.version, tapeHandle: cellGet(tp.handleRaw), jitHandle: intToI64(0) }
+}
 
 def addSameRaw(a: Tensor, b: Tensor): Tensor = {
     let out = allocTensorOn(a.shape, a.device);
