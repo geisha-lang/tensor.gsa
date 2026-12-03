@@ -11,8 +11,10 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet}
-use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
-use sys.ffi.dlSymDefault
+use std.map.{Map, mapNew, mapGet, mapInsert, mapClear}
+use std.sync.{MVar, mvarNew, mvarTake, mvarPut}
+use std.actor.{Actor, actorSpawn, actorAsk}
+use sys.ffi.{dlSymDefault, ptrFromInt}
 
 // ============================================================================
 // Direct Objective-C Runtime & Metal C ABI Bindings
@@ -215,25 +217,54 @@ data MetalCtx {
     queue: Ptr,
     library: Ptr,
     objcReleaseFn: Option Ptr,
-    pipelines: StrMap Ptr,
+    pipelines: Map String Ptr,
+    builtinOwned: Vec Ptr,
+    jitPipelines: Map String Ptr,
+    jitOwned: Vec Ptr,
     pendingCmd: Cell (Option Ptr),
     lastCommitted: Cell (Option Ptr),
-    keepAlive: Vec ForeignPtr,
-    committedKeepAlive: Vec ForeignPtr,
     tempRelease: Vec Ptr,
     committedTempRelease: Vec Ptr,
 }
 
-def gMetalCtx: Cell (Option MetalCtx) = cellNew(None)
-def gMetalProbed: Cell Bool = cellNew(false)
+data MetalActorState {
+    probed: Cell Bool,
+    ctx: Cell (Option MetalCtx),
+}
+
+def gMetalActorSlot: MVar (Option (Actor MetalActorState)) = mvarNew(None)
+
+def getMetalActor(): Actor MetalActorState = {
+    let cur = mvarTake(gMetalActorSlot);
+    match cur {
+        Some(a) -> {
+            mvarPut(gMetalActorSlot, Some(a));
+            a
+        },
+        None -> {
+            let a = actorSpawn(() -> MetalActorState {
+                probed: cellNew(false),
+                ctx: cellNew(None),
+            });
+            mvarPut(gMetalActorSlot, Some(a));
+            a
+        },
+    }
+}
+
+def tryGetMetalActor(): Option (Actor MetalActorState) = {
+    let cur = mvarTake(gMetalActorSlot);
+    mvarPut(gMetalActorSlot, cur);
+    cur
+}
 
 def nsString(s: String): Ptr =
     msg1_str(c_objc_class("NSString"), c_sel("stringWithUTF8String:"), s)
 
-def getMetalCtx(): Option MetalCtx =
-    if (cellGet(gMetalProbed)) cellGet(gMetalCtx)
+def getMetalCtxIn(st: MetalActorState): Option MetalCtx =
+    if (cellGet(st.probed)) cellGet(st.ctx)
     else {
-        cellSet(gMetalProbed, true);
+        cellSet(st.probed, true);
         let pool = c_pool_push();
         match c_mtl_default_device() {
             None -> {
@@ -250,114 +281,202 @@ def getMetalCtx(): Option MetalCtx =
                     queue: queue,
                     library: lib,
                     objcReleaseFn: relFn,
-                    pipelines: strMapNew(),
+                    pipelines: mapNew(),
+                    builtinOwned: vecNew(),
+                    jitPipelines: mapNew(),
+                    jitOwned: vecNew(),
                     pendingCmd: cellNew(None),
                     lastCommitted: cellNew(None),
-                    keepAlive: vecNew(),
-                    committedKeepAlive: vecNew(),
                     tempRelease: vecNew(),
                     committedTempRelease: vecNew(),
                 };
-                cellSet(gMetalCtx, Some(ctx));
+                cellSet(st.ctx, Some(ctx));
                 c_pool_pop(pool);
                 Some(ctx)
             },
         }
     }
 
-pub def metalAvailable(): Bool = match getMetalCtx() {
-    Some(_) -> true,
-    None -> false,
-}
-
-// Expose raw MTLDevice / MTLCommandQueue so sibling libraries (e.g. kernel.gsa)
-// can share one FIFO Metal command queue without CPU sync stalls.
-pub def metalRawDevice(): Option Ptr = match getMetalCtx() {
-    Some(ctx) -> Some(ctx.device),
-    None -> None,
-}
-
-pub def metalRawQueue(): Option Ptr = match getMetalCtx() {
-    Some(ctx) -> Some(ctx.queue),
-    None -> None,
-}
-
-pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void = {
-    metalSync();
-    let pool = c_pool_push();
-    let _ = msg0(dev, c_sel("retain"));
-    let _ = msg0(queue, c_sel("retain"));
-    let srcNs = nsString(mslSource());
-    let lib = msg3_poo(dev, c_sel("newLibraryWithSource:options:error:"), srcNs, None, None);
-    let relFn = dlSymDefault("objc_release");
-    let ctx = MetalCtx {
-        device: dev,
-        queue: queue,
-        library: lib,
-        objcReleaseFn: relFn,
-        pipelines: strMapNew(),
-        pendingCmd: cellNew(None),
-        lastCommitted: cellNew(None),
-        keepAlive: vecNew(),
-        committedKeepAlive: vecNew(),
-        tempRelease: vecNew(),
-        committedTempRelease: vecNew(),
-    };
-    cellSet(gMetalProbed, true);
-    cellSet(gMetalCtx, Some(ctx));
-    c_pool_pop(pool)
-}
-
-// Commit any pending Metal command buffer without blocking CPU (enables strict FIFO ordering
-// across libraries sharing the same MTLCommandQueue).
-pub def metalFlush(): Void = match getMetalCtx() {
+def metalFlushCtx(ctx: MetalCtx): Void = match cellGet(ctx.pendingCmd) {
     None -> (),
-    Some(ctx) -> match cellGet(ctx.pendingCmd) {
+    Some(cb) -> {
+        let pool = c_pool_push();
+        match cellGet(ctx.lastCommitted) {
+            Some(oldCb) -> msg0_v(oldCb, c_sel("release")),
+            None -> (),
+        };
+        msg0_v(cb, c_sel("commit"));
+        cellSet(ctx.lastCommitted, Some(cb));
+        cellSet(ctx.pendingCmd, None);
+        let i = cellNew(0);
+        while (cellGet(i) < vecLen(ctx.tempRelease)) {
+            match vecGet(ctx.tempRelease, cellGet(i)) {
+                Some(obj) -> vecPush(ctx.committedTempRelease, obj),
+                None -> (),
+            };
+            cellSet(i, cellGet(i) + 1)
+        };
+        vecClear(ctx.tempRelease);
+        c_pool_pop(pool)
+    },
+}
+
+def metalSyncCtx(ctx: MetalCtx): Void = {
+    metalFlushCtx(ctx);
+    match cellGet(ctx.lastCommitted) {
         None -> (),
         Some(cb) -> {
             let pool = c_pool_push();
-            match cellGet(ctx.lastCommitted) {
-                Some(oldCb) -> msg0_v(oldCb, c_sel("release")),
-                None -> (),
-            };
-            msg0_v(cb, c_sel("commit"));
-            cellSet(ctx.lastCommitted, Some(cb));
-            cellSet(ctx.pendingCmd, None);
+            msg0_v(cb, c_sel("waitUntilCompleted"));
+            msg0_v(cb, c_sel("release"));
+            cellSet(ctx.lastCommitted, None);
             let i = cellNew(0);
-            while (cellGet(i) < vecLen(ctx.tempRelease)) {
-                match vecGet(ctx.tempRelease, cellGet(i)) {
-                    Some(obj) -> vecPush(ctx.committedTempRelease, obj),
+            let n = vecLen(ctx.committedTempRelease);
+            while (cellGet(i) < n) {
+                match vecGet(ctx.committedTempRelease, cellGet(i)) {
+                    Some(obj) -> msg0_v(obj, c_sel("release")),
                     None -> (),
                 };
                 cellSet(i, cellGet(i) + 1)
             };
-            vecClear(ctx.tempRelease);
-            let j = cellNew(0);
-            while (cellGet(j) < vecLen(ctx.keepAlive)) {
-                match vecGet(ctx.keepAlive, cellGet(j)) {
-                    Some(fp) -> vecPush(ctx.committedKeepAlive, fp),
-                    None -> (),
-                };
-                cellSet(j, cellGet(j) + 1)
-            };
-            vecClear(ctx.keepAlive);
+            vecClear(ctx.committedTempRelease);
             c_pool_pop(pool)
         },
-    },
+    }
+}
+
+pub def metalAvailable(): Bool =
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        Some(_) -> true,
+        None -> false,
+    })
+
+// Expose raw MTLDevice / MTLCommandQueue so sibling libraries (e.g. kernel.gsa)
+// can share one FIFO Metal command queue without CPU sync stalls.
+pub def metalRawDevice(): Option Ptr = {
+    let addrOpt = actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        Some(ctx) -> Some(ptrToInt(ctx.device)),
+        None -> None,
+    });
+    match addrOpt {
+        Some(addr) -> ptrFromInt(addr),
+        None -> None,
+    }
+}
+
+pub def metalRawQueue(): Option Ptr = {
+    let addrOpt = actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        Some(ctx) -> Some(ptrToInt(ctx.queue)),
+        None -> None,
+    });
+    match addrOpt {
+        Some(addr) -> ptrFromInt(addr),
+        None -> None,
+    }
+}
+
+def releasePtrVec(v: Vec Ptr): Void = {
+    let i = cellNew(0);
+    let n = vecLen(v);
+    while (cellGet(i) < n) {
+        match vecGet(v, cellGet(i)) {
+            Some(obj) -> msg0_v(obj, c_sel("release")),
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    vecClear(v)
+}
+
+def clearMetalJitCacheCtx(ctx: MetalCtx): Void = {
+    metalSyncCtx(ctx);
+    releasePtrVec(ctx.jitOwned);
+    mapClear(ctx.jitPipelines)
+}
+
+def destroyMetalCtx(ctx: MetalCtx): Void = {
+    let pool = c_pool_push();
+    metalSyncCtx(ctx);
+    releasePtrVec(ctx.jitOwned);
+    mapClear(ctx.jitPipelines);
+    releasePtrVec(ctx.builtinOwned);
+    mapClear(ctx.pipelines);
+    msg0_v(ctx.library, c_sel("release"));
+    msg0_v(ctx.queue, c_sel("release"));
+    msg0_v(ctx.device, c_sel("release"));
+    c_pool_pop(pool)
+}
+
+pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void = {
+    let devAddr = ptrToInt(dev);
+    let qAddr = ptrToInt(queue);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> {
+        match (ptrFromInt(devAddr), ptrFromInt(qAddr)) {
+            (Some(d), Some(q)) -> {
+                let pool = c_pool_push();
+                // Retain new device/queue BEFORE releasing oldCtx so re-adopting
+                // the same device or queue cannot drop its refcount to zero.
+                let _ = msg0(d, c_sel("retain"));
+                let _ = msg0(q, c_sel("retain"));
+                match cellGet(st.ctx) {
+                    Some(oldCtx) -> destroyMetalCtx(oldCtx),
+                    None -> (),
+                };
+                let srcNs = nsString(mslSource());
+                let lib = msg3_poo(d, c_sel("newLibraryWithSource:options:error:"), srcNs, None, None);
+                let relFn = dlSymDefault("objc_release");
+                let ctx = MetalCtx {
+                    device: d,
+                    queue: q,
+                    library: lib,
+                    objcReleaseFn: relFn,
+                    pipelines: mapNew(),
+                    builtinOwned: vecNew(),
+                    jitPipelines: mapNew(),
+                    jitOwned: vecNew(),
+                    pendingCmd: cellNew(None),
+                    lastCommitted: cellNew(None),
+                    tempRelease: vecNew(),
+                    committedTempRelease: vecNew(),
+                };
+                cellSet(st.probed, true);
+                cellSet(st.ctx, Some(ctx));
+                c_pool_pop(pool)
+            },
+            _ -> {
+                match cellGet(st.ctx) {
+                    Some(oldCtx) -> destroyMetalCtx(oldCtx),
+                    None -> (),
+                };
+                cellSet(st.ctx, None)
+            },
+        }
+    })
+}
+
+// Commit any pending Metal command buffer without blocking CPU (enables strict FIFO ordering
+// across libraries sharing the same MTLCommandQueue).
+pub def metalFlush(): Void = match tryGetMetalActor() {
+    None -> (),
+    Some(a) -> actorAsk(a, (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> (),
+        Some(ctx) -> metalFlushCtx(ctx),
+    }),
 }
 
 pub def metalReleasePipeline(pso: Ptr): Void =
     msg0_v(pso, c_sel("release"))
 
 def getPipeline(ctx: MetalCtx, name: String): Ptr =
-    match strMapGet(ctx.pipelines, name) {
+    match mapGet(ctx.pipelines, name) {
         Some(p) -> p,
         None -> {
             let pool = c_pool_push();
             let fnObj = msg1_p(ctx.library, c_sel("newFunctionWithName:"), nsString(name));
             let pso = msg2_po(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
             msg0_v(fnObj, c_sel("release"));
-            strMapInsert(ctx.pipelines, name, pso);
+            mapInsert(ctx.pipelines, name, pso);
+            vecPush(ctx.builtinOwned, pso);
             c_pool_pop(pool);
             pso
         },
@@ -374,59 +493,68 @@ def ensureCmdBuf(ctx: MetalCtx): Ptr = match cellGet(ctx.pendingCmd) {
 }
 
 // Commit and wait for all pending Metal GPU operations (called automatically before CPU reads).
-pub def metalSync(): Void = match getMetalCtx() {
+pub def metalSync(): Void = match tryGetMetalActor() {
     None -> (),
-    Some(ctx) -> {
-        metalFlush();
-        match cellGet(ctx.lastCommitted) {
-            None -> (),
-            Some(cb) -> {
-                let pool = c_pool_push();
-                msg0_v(cb, c_sel("waitUntilCompleted"));
-                msg0_v(cb, c_sel("release"));
-                cellSet(ctx.lastCommitted, None);
-                let i = cellNew(0);
-                let n = vecLen(ctx.committedTempRelease);
-                while (cellGet(i) < n) {
-                    match vecGet(ctx.committedTempRelease, cellGet(i)) {
-                        Some(obj) -> msg0_v(obj, c_sel("release")),
-                        None -> (),
-                    };
-                    cellSet(i, cellGet(i) + 1)
-                };
-                vecClear(ctx.committedTempRelease);
-                vecClear(ctx.committedKeepAlive);
-                c_pool_pop(pool)
-            },
-        }
-    },
+    Some(a) -> actorAsk(a, (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> (),
+        Some(ctx) -> metalSyncCtx(ctx),
+    }),
 }
 
 // Allocate Unified Memory `MTLBuffer` (`MTLResourceStorageModeShared = 0`):
 // Returns `(cpuViewForeignPtr, gpuOwnerForeignPtr)` sharing the exact same physical RAM!
-pub def metalAllocShared(nbytes: Int64): (ForeignPtr, Option ForeignPtr) = match getMetalCtx() {
-    None -> (foreignPtrAlloc(if (nbytes > intToI64(0)) nbytes else intToI64(4)), None),
-    Some(ctx) -> {
-        let sz = if (nbytes > intToI64(0)) nbytes else intToI64(64);
-        let mtlBuf = msg2_i64(ctx.device, c_sel("newBufferWithLength:options:"), sz, intToI64(0));
-        let contentsPtr = msg0(mtlBuf, c_sel("contents"));
-        let gpuOwner = match ctx.objcReleaseFn {
-            Some(rel) -> foreignPtrNew(mtlBuf, rel, sz),
-            None -> foreignPtrBorrowed(mtlBuf),
-        };
-        let cpuView = foreignPtrBorrowed(contentsPtr);
-        (cpuView, Some(gpuOwner))
-    },
+pub def metalAllocShared(nbytes: Int64): (ForeignPtr, Option ForeignPtr) = {
+    let sz = if (nbytes > intToI64(0)) nbytes else intToI64(64);
+    let allocOpt = actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> None,
+        Some(ctx) -> {
+            let mtlBuf = msg2_i64(ctx.device, c_sel("newBufferWithLength:options:"), sz, intToI64(0));
+            let contentsPtr = msg0(mtlBuf, c_sel("contents"));
+            let relAddr = match ctx.objcReleaseFn {
+                Some(rel) -> ptrToInt(rel),
+                None -> intToI64(0),
+            };
+            Some((ptrToInt(contentsPtr), ptrToInt(mtlBuf), relAddr))
+        },
+    });
+    match allocOpt {
+        None -> (foreignPtrAlloc(if (nbytes > intToI64(0)) nbytes else intToI64(4)), None),
+        Some((contentsAddr, mtlAddr, relAddr)) -> match (ptrFromInt(contentsAddr), ptrFromInt(mtlAddr)) {
+            (Some(contentsPtr), Some(mtlBuf)) -> {
+                let gpuOwner = match ptrFromInt(relAddr) {
+                    Some(rel) -> foreignPtrNew(mtlBuf, rel, sz),
+                    None -> foreignPtrBorrowed(mtlBuf),
+                };
+                let cpuView = foreignPtrBorrowed(contentsPtr);
+                (cpuView, Some(gpuOwner))
+            },
+            _ -> (foreignPtrAlloc(if (nbytes > intToI64(0)) nbytes else intToI64(4)), None),
+        },
+    }
 }
 
 extern noalloc "gc_foreign_ptr_get" def c_fp_raw(fp: ForeignPtr): Ptr
 
-def unwrapGpuBuf(ctx: MetalCtx, gpuOpt: Option ForeignPtr): Option Ptr = match gpuOpt {
-    Some(fp) -> {
-        vecPush(ctx.keepAlive, fp);
-        Some(c_fp_raw(fp))
+def retainGpuBufAddr(gpuOpt: Option ForeignPtr): Int64 = match gpuOpt {
+    Some(fp) -> withForeignPtr(fp, (_) -> {
+        let raw = c_fp_raw(fp);
+        let _ = msg0(raw, c_sel("retain"));
+        ptrToInt(raw)
+    }),
+    None -> intToI64(0),
+}
+
+def adoptRetainedBuf(ctx: MetalCtx, addr: Int64): Option Ptr = match ptrFromInt(addr) {
+    Some(p) -> {
+        vecPush(ctx.tempRelease, p);
+        Some(p)
     },
     None -> None,
+}
+
+def releaseAddrIfNonNull(addr: Int64): Void = match ptrFromInt(addr) {
+    Some(p) -> msg0_v(p, c_sel("release")),
+    None -> (),
 }
 
 // ============================================================================
@@ -438,52 +566,61 @@ pub def metalSgemm(
     m: Int, n: Int, k: Int,
     alpha: Float, aGpu: Option ForeignPtr, bGpu: Option ForeignPtr,
     beta: Float, cGpu: Option ForeignPtr
-): Void = match getMetalCtx() {
-    None -> (),
-    Some(ctx) -> {
-        let pool = c_pool_push();
-        let cb = ensureCmdBuf(ctx);
-        let bufA = unwrapGpuBuf(ctx, aGpu);
-        let bufB = unwrapGpuBuf(ctx, bGpu);
-        let bufC = unwrapGpuBuf(ctx, cGpu);
+): Void = {
+    let aAddr = retainGpuBufAddr(aGpu);
+    let bAddr = retainGpuBufAddr(bGpu);
+    let cAddr = retainGpuBufAddr(cGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(aAddr);
+            releaseAddrIfNonNull(bAddr);
+            releaseAddrIfNonNull(cAddr)
+        },
+        Some(ctx) -> {
+            let pool = c_pool_push();
+            let cb = ensureCmdBuf(ctx);
+            let bufA = adoptRetainedBuf(ctx, aAddr);
+            let bufB = adoptRetainedBuf(ctx, bAddr);
+            let bufC = adoptRetainedBuf(ctx, cAddr);
 
-        let aRows = intToI64(if (transA) k else m);
-        let aCols = intToI64(if (transA) m else k);
-        let bRows = intToI64(if (transB) n else k);
-        let bCols = intToI64(if (transB) k else n);
-        let m64 = intToI64(m);
-        let n64 = intToI64(n);
-        let k64 = intToI64(k);
-        let f32Type = 268435488; // MPSDataTypeFloat32
+            let aRows = intToI64(if (transA) k else m);
+            let aCols = intToI64(if (transA) m else k);
+            let bRows = intToI64(if (transB) n else k);
+            let bCols = intToI64(if (transB) k else n);
+            let m64 = intToI64(m);
+            let n64 = intToI64(n);
+            let k64 = intToI64(k);
+            let f32Type = 268435488; // MPSDataTypeFloat32
 
-        let descCls = c_objc_class("MPSMatrixDescriptor");
-        let selDesc = c_sel("matrixDescriptorWithRows:columns:rowBytes:dataType:");
-        let dA = msg4_desc(descCls, selDesc, aRows, aCols, aCols * intToI64(4), f32Type);
-        let dB = msg4_desc(descCls, selDesc, bRows, bCols, bCols * intToI64(4), f32Type);
-        let dC = msg4_desc(descCls, selDesc, m64, n64, n64 * intToI64(4), f32Type);
+            let descCls = c_objc_class("MPSMatrixDescriptor");
+            let selDesc = c_sel("matrixDescriptorWithRows:columns:rowBytes:dataType:");
+            let dA = msg4_desc(descCls, selDesc, aRows, aCols, aCols * intToI64(4), f32Type);
+            let dB = msg4_desc(descCls, selDesc, bRows, bCols, bCols * intToI64(4), f32Type);
+            let dC = msg4_desc(descCls, selDesc, m64, n64, n64 * intToI64(4), f32Type);
 
-        let matCls = c_objc_class("MPSMatrix");
-        let selAlloc = c_sel("alloc");
-        let selInitMat = c_sel("initWithBuffer:descriptor:");
-        let mA = msg2_op(msg0(matCls, selAlloc), selInitMat, bufA, dA);
-        let mB = msg2_op(msg0(matCls, selAlloc), selInitMat, bufB, dB);
-        let mC = msg2_op(msg0(matCls, selAlloc), selInitMat, bufC, dC);
+            let matCls = c_objc_class("MPSMatrix");
+            let selAlloc = c_sel("alloc");
+            let selInitMat = c_sel("initWithBuffer:descriptor:");
+            let mA = msg2_op(msg0(matCls, selAlloc), selInitMat, bufA, dA);
+            let mB = msg2_op(msg0(matCls, selAlloc), selInitMat, bufB, dB);
+            let mC = msg2_op(msg0(matCls, selAlloc), selInitMat, bufC, dC);
 
-        let mmCls = c_objc_class("MPSMatrixMultiplication");
-        let mm = msg8_mps_mm(
-            msg0(mmCls, selAlloc),
-            c_sel("initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"),
-            ctx.device, if (transA) 1 else 0, if (transB) 1 else 0,
-            m64, n64, k64, alpha, beta
-        );
-        msg4_v_pppp(mm, c_sel("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"), cb, mA, mB, mC);
+            let mmCls = c_objc_class("MPSMatrixMultiplication");
+            let mm = msg8_mps_mm(
+                msg0(mmCls, selAlloc),
+                c_sel("initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"),
+                ctx.device, if (transA) 1 else 0, if (transB) 1 else 0,
+                m64, n64, k64, alpha, beta
+            );
+            msg4_v_pppp(mm, c_sel("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"), cb, mA, mB, mC);
 
-        vecPush(ctx.tempRelease, mm);
-        vecPush(ctx.tempRelease, mA);
-        vecPush(ctx.tempRelease, mB);
-        vecPush(ctx.tempRelease, mC);
-        c_pool_pop(pool)
-    },
+            vecPush(ctx.tempRelease, mm);
+            vecPush(ctx.tempRelease, mA);
+            vecPush(ctx.tempRelease, mB);
+            vecPush(ctx.tempRelease, mC);
+            c_pool_pop(pool)
+        },
+    })
 }
 
 pub def metalBgemm(
@@ -491,53 +628,62 @@ pub def metalBgemm(
     m: Int, n: Int, k: Int,
     alpha: Float, aGpu: Option ForeignPtr, bGpu: Option ForeignPtr,
     beta: Float, cGpu: Option ForeignPtr
-): Void = match getMetalCtx() {
-    None -> (),
-    Some(ctx) -> {
-        let pool = c_pool_push();
-        let cb = ensureCmdBuf(ctx);
-        let bufA = unwrapGpuBuf(ctx, aGpu);
-        let bufB = unwrapGpuBuf(ctx, bGpu);
-        let bufC = unwrapGpuBuf(ctx, cGpu);
+): Void = {
+    let aAddr = retainGpuBufAddr(aGpu);
+    let bAddr = retainGpuBufAddr(bGpu);
+    let cAddr = retainGpuBufAddr(cGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(aAddr);
+            releaseAddrIfNonNull(bAddr);
+            releaseAddrIfNonNull(cAddr)
+        },
+        Some(ctx) -> {
+            let pool = c_pool_push();
+            let cb = ensureCmdBuf(ctx);
+            let bufA = adoptRetainedBuf(ctx, aAddr);
+            let bufB = adoptRetainedBuf(ctx, bAddr);
+            let bufC = adoptRetainedBuf(ctx, cAddr);
 
-        let b64 = intToI64(batch);
-        let aRows = intToI64(if (transA) k else m);
-        let aCols = intToI64(if (transA) m else k);
-        let bRows = intToI64(if (transB) n else k);
-        let bCols = intToI64(if (transB) k else n);
-        let m64 = intToI64(m);
-        let n64 = intToI64(n);
-        let k64 = intToI64(k);
-        let f32Type = 268435488;
+            let b64 = intToI64(batch);
+            let aRows = intToI64(if (transA) k else m);
+            let aCols = intToI64(if (transA) m else k);
+            let bRows = intToI64(if (transB) n else k);
+            let bCols = intToI64(if (transB) k else n);
+            let m64 = intToI64(m);
+            let n64 = intToI64(n);
+            let k64 = intToI64(k);
+            let f32Type = 268435488;
 
-        let descCls = c_objc_class("MPSMatrixDescriptor");
-        let selBDesc = c_sel("matrixDescriptorWithRows:columns:matrices:rowBytes:matrixBytes:dataType:");
-        let dA = msg6_bdesc(descCls, selBDesc, aRows, aCols, b64, aCols * intToI64(4), aRows * aCols * intToI64(4), f32Type);
-        let dB = msg6_bdesc(descCls, selBDesc, bRows, bCols, b64, bCols * intToI64(4), bRows * bCols * intToI64(4), f32Type);
-        let dC = msg6_bdesc(descCls, selBDesc, m64, n64, b64, n64 * intToI64(4), m64 * n64 * intToI64(4), f32Type);
+            let descCls = c_objc_class("MPSMatrixDescriptor");
+            let selBDesc = c_sel("matrixDescriptorWithRows:columns:matrices:rowBytes:matrixBytes:dataType:");
+            let dA = msg6_bdesc(descCls, selBDesc, aRows, aCols, b64, aCols * intToI64(4), aRows * aCols * intToI64(4), f32Type);
+            let dB = msg6_bdesc(descCls, selBDesc, bRows, bCols, b64, bCols * intToI64(4), bRows * bCols * intToI64(4), f32Type);
+            let dC = msg6_bdesc(descCls, selBDesc, m64, n64, b64, n64 * intToI64(4), m64 * n64 * intToI64(4), f32Type);
 
-        let matCls = c_objc_class("MPSMatrix");
-        let selAlloc = c_sel("alloc");
-        let selInitMat = c_sel("initWithBuffer:descriptor:");
-        let mA = msg2_op(msg0(matCls, selAlloc), selInitMat, bufA, dA);
-        let mB = msg2_op(msg0(matCls, selAlloc), selInitMat, bufB, dB);
-        let mC = msg2_op(msg0(matCls, selAlloc), selInitMat, bufC, dC);
+            let matCls = c_objc_class("MPSMatrix");
+            let selAlloc = c_sel("alloc");
+            let selInitMat = c_sel("initWithBuffer:descriptor:");
+            let mA = msg2_op(msg0(matCls, selAlloc), selInitMat, bufA, dA);
+            let mB = msg2_op(msg0(matCls, selAlloc), selInitMat, bufB, dB);
+            let mC = msg2_op(msg0(matCls, selAlloc), selInitMat, bufC, dC);
 
-        let mmCls = c_objc_class("MPSMatrixMultiplication");
-        let mm = msg8_mps_mm(
-            msg0(mmCls, selAlloc),
-            c_sel("initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"),
-            ctx.device, if (transA) 1 else 0, if (transB) 1 else 0,
-            m64, n64, k64, alpha, beta
-        );
-        msg4_v_pppp(mm, c_sel("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"), cb, mA, mB, mC);
+            let mmCls = c_objc_class("MPSMatrixMultiplication");
+            let mm = msg8_mps_mm(
+                msg0(mmCls, selAlloc),
+                c_sel("initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"),
+                ctx.device, if (transA) 1 else 0, if (transB) 1 else 0,
+                m64, n64, k64, alpha, beta
+            );
+            msg4_v_pppp(mm, c_sel("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"), cb, mA, mB, mC);
 
-        vecPush(ctx.tempRelease, mm);
-        vecPush(ctx.tempRelease, mA);
-        vecPush(ctx.tempRelease, mB);
-        vecPush(ctx.tempRelease, mC);
-        c_pool_pop(pool)
-    },
+            vecPush(ctx.tempRelease, mm);
+            vecPush(ctx.tempRelease, mA);
+            vecPush(ctx.tempRelease, mB);
+            vecPush(ctx.tempRelease, mC);
+            c_pool_pop(pool)
+        },
+    })
 }
 
 // ============================================================================
@@ -573,9 +719,16 @@ def dispatchGroups1d(enc: Ptr, nGroups: Int, tgSize: Int): Void =
         })
     )
 
-pub def metalBinopSame(op: Int, aGpu: Option ForeignPtr, bGpu: Option ForeignPtr, outGpu: Option ForeignPtr, n: Int): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalBinopSame(op: Int, aGpu: Option ForeignPtr, bGpu: Option ForeignPtr, outGpu: Option ForeignPtr, n: Int): Void = {
+    let aAddr = retainGpuBufAddr(aGpu);
+    let bAddr = retainGpuBufAddr(bGpu);
+    let oAddr = retainGpuBufAddr(outGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(aAddr);
+            releaseAddrIfNonNull(bAddr);
+            releaseAddrIfNonNull(oAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let kname = if (op == 0) "k_add" else if (op == 1) "k_sub" else if (op == 2) "k_mul" else "k_div";
@@ -584,18 +737,24 @@ pub def metalBinopSame(op: Int, aGpu: Option ForeignPtr, bGpu: Option ForeignPtr
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, aGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, bGpu), intToI64(0), intToI64(1));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, outGpu), intToI64(0), intToI64(2));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, aAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, bAddr), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, oAddr), intToI64(0), intToI64(2));
             dispatch1d(enc, n);
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalScaleOrAxpy(kname: String, aGpu: Option ForeignPtr, outGpu: Option ForeignPtr, s: Float32, n: Int): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalScaleOrAxpy(kname: String, aGpu: Option ForeignPtr, outGpu: Option ForeignPtr, s: Float32, n: Int): Void = {
+    let aAddr = retainGpuBufAddr(aGpu);
+    let oAddr = retainGpuBufAddr(outGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(aAddr);
+            releaseAddrIfNonNull(oAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, kname);
@@ -603,8 +762,8 @@ pub def metalScaleOrAxpy(kname: String, aGpu: Option ForeignPtr, outGpu: Option 
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, aGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, outGpu), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, aAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, oAddr), intToI64(0), intToI64(1));
             withAlloca(4, (sp) -> {
                 scopedPtrWriteF32Le(sp, 0, s);
                 msg3_v_spi64i64(enc, c_sel("setBytes:length:atIndex:"), sp, intToI64(4), intToI64(2))
@@ -613,11 +772,17 @@ pub def metalScaleOrAxpy(kname: String, aGpu: Option ForeignPtr, outGpu: Option 
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalUnary2(kname: String, xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, n: Int): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalUnary2(kname: String, xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, n: Int): Void = {
+    let xAddr = retainGpuBufAddr(xGpu);
+    let oAddr = retainGpuBufAddr(outGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(xAddr);
+            releaseAddrIfNonNull(oAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, kname);
@@ -625,17 +790,25 @@ pub def metalUnary2(kname: String, xGpu: Option ForeignPtr, outGpu: Option Forei
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, xGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, outGpu), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, xAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, oAddr), intToI64(0), intToI64(1));
             dispatch1d(enc, n);
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalUnary3(kname: String, aGpu: Option ForeignPtr, bGpu: Option ForeignPtr, outGpu: Option ForeignPtr, n: Int): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalUnary3(kname: String, aGpu: Option ForeignPtr, bGpu: Option ForeignPtr, outGpu: Option ForeignPtr, n: Int): Void = {
+    let aAddr = retainGpuBufAddr(aGpu);
+    let bAddr = retainGpuBufAddr(bGpu);
+    let oAddr = retainGpuBufAddr(outGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(aAddr);
+            releaseAddrIfNonNull(bAddr);
+            releaseAddrIfNonNull(oAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, kname);
@@ -643,35 +816,207 @@ pub def metalUnary3(kname: String, aGpu: Option ForeignPtr, bGpu: Option Foreign
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, aGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, bGpu), intToI64(0), intToI64(1));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, outGpu), intToI64(0), intToI64(2));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, aAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, bAddr), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, oAddr), intToI64(0), intToI64(2));
             dispatch1d(enc, n);
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalCompileCustomKernel(src: String, fnName: String): Option Ptr = match getMetalCtx() {
-    None -> None,
-    Some(ctx) -> {
-        let pool = c_pool_push();
-        let srcNs = nsString(src);
-        match msg3_poo_opt(ctx.device, c_sel("newLibraryWithSource:options:error:"), srcNs, None, None) {
+def compileCustomKernelCtx(ctx: MetalCtx, src: String, fnName: String): Option Ptr = {
+    let pool = c_pool_push();
+    let srcNs = nsString(src);
+    match msg3_poo_opt(ctx.device, c_sel("newLibraryWithSource:options:error:"), srcNs, None, None) {
+        None -> {
+            c_pool_pop(pool);
+            None
+        },
+        Some(lib) -> {
+            let fnObj = msg1_p(lib, c_sel("newFunctionWithName:"), nsString(fnName));
+            let pso = msg2_po_opt(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
+            msg0_v(fnObj, c_sel("release"));
+            msg0_v(lib, c_sel("release"));
+            c_pool_pop(pool);
+            pso
+        },
+    }
+}
+
+def encodeJitDispatchCtx(
+    ctx: MetalCtx, psoPtr: Ptr,
+    inAddrs: ImmArray Int64, nIn: Int,
+    outAddr: Int64, scArr: ImmArray Float32, nSc: Int, n: Int
+): Void = {
+    let pool = c_pool_push();
+    let cb = ensureCmdBuf(ctx);
+    let enc = msg0(cb, c_sel("computeCommandEncoder"));
+    msg1_v_p(enc, c_sel("setComputePipelineState:"), psoPtr);
+    let selBuf = c_sel("setBuffer:offset:atIndex:");
+    let selBytes = c_sel("setBytes:length:atIndex:");
+    let i = cellNew(0);
+    while (cellGet(i) < nIn) {
+        let idx = cellGet(i);
+        msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, immArrayGet(inAddrs, idx)), intToI64(0), intToI64(idx));
+        cellSet(i, idx + 1)
+    };
+    msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, outAddr), intToI64(0), intToI64(nIn));
+    let scBytes = if (nSc > 0) nSc * 4 else 4;
+    withAlloca(scBytes, (sp) -> {
+        let k = cellNew(0);
+        while (cellGet(k) < nSc) {
+            let idx = cellGet(k);
+            scopedPtrWriteF32Le(sp, idx * 4, immArrayGet(scArr, idx));
+            cellSet(k, idx + 1)
+        };
+        msg3_v_spi64i64(enc, selBytes, sp, intToI64(scBytes), intToI64(nIn + 1))
+    });
+    withAlloca(4, (nsp) -> {
+        scopedPtrWriteI32Le(nsp, 0, n);
+        msg3_v_spi64i64(enc, selBytes, nsp, intToI64(4), intToI64(nIn + 2))
+    });
+    dispatch1d(enc, n);
+    msg0_v(enc, c_sel("endEncoding"));
+    c_pool_pop(pool)
+}
+
+def releaseJitBuffers(inAddrs: ImmArray Int64, nIn: Int, outAddr: Int64): Void = {
+    let ri = cellNew(0);
+    while (cellGet(ri) < nIn) {
+        releaseAddrIfNonNull(immArrayGet(inAddrs, cellGet(ri)));
+        cellSet(ri, cellGet(ri) + 1)
+    };
+    releaseAddrIfNonNull(outAddr)
+}
+
+def packJitArgs(
+    inGpus: Vec (Option ForeignPtr),
+    outGpu: Option ForeignPtr,
+    scalars: Vec Float32
+): (ImmArray Int64, Int, Int64, ImmArray Float32, Int) = {
+    let nIn = vecLen(inGpus);
+    let inArrMut = arrayNew(if (nIn > 0) nIn else 1, intToI64(0));
+    let i0 = cellNew(0);
+    while (cellGet(i0) < nIn) {
+        let idx = cellGet(i0);
+        match vecGet(inGpus, idx) {
+            Some(gOpt) -> arraySet(inArrMut, idx, retainGpuBufAddr(gOpt)),
+            None -> (),
+        };
+        cellSet(i0, idx + 1)
+    };
+    let inAddrs = arrayFreeze(inArrMut);
+    let outAddr = retainGpuBufAddr(outGpu);
+    let nSc = vecLen(scalars);
+    let scMut = arrayNew(if (nSc > 0) nSc else 1, floatToF32(0.0));
+    let s0 = cellNew(0);
+    while (cellGet(s0) < nSc) {
+        let idx = cellGet(s0);
+        match vecGet(scalars, idx) {
+            Some(v) -> arraySet(scMut, idx, v),
+            None -> (),
+        };
+        cellSet(s0, idx + 1)
+    };
+    (inAddrs, nIn, outAddr, arrayFreeze(scMut), nSc)
+}
+
+// Atomic cache-lookup + dispatch inside MetalActor (zero MSL codegen on hit, zero UAF window).
+pub def metalJitTryDispatch(
+    sig: String,
+    inGpus: Vec (Option ForeignPtr),
+    outGpu: Option ForeignPtr,
+    scalars: Vec Float32,
+    n: Int
+): Bool = {
+    let (inAddrs, nIn, outAddr, scArr, nSc) = packJitArgs(inGpus, outGpu, scalars);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseJitBuffers(inAddrs, nIn, outAddr);
+            false
+        },
+        Some(ctx) -> match mapGet(ctx.jitPipelines, sig) {
+            Some(psoPtr) -> {
+                if (n > 0) encodeJitDispatchCtx(ctx, psoPtr, inAddrs, nIn, outAddr, scArr, nSc, n)
+                else releaseJitBuffers(inAddrs, nIn, outAddr);
+                true
+            },
             None -> {
-                c_pool_pop(pool);
-                None
+                releaseJitBuffers(inAddrs, nIn, outAddr);
+                false
             },
-            Some(lib) -> {
-                let fnObj = msg1_p(lib, c_sel("newFunctionWithName:"), nsString(fnName));
-                let pso = msg2_po_opt(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
-                msg0_v(fnObj, c_sel("release"));
-                msg0_v(lib, c_sel("release"));
-                c_pool_pop(pool);
-                pso
+        },
+    })
+}
+
+// Atomic check-or-compile + bounded eviction + dispatch inside MetalActor (single owner, no nested actorAsk).
+// Returns `(dispatched, didCompile)`.
+pub def metalJitCompileAndDispatch(
+    sig: String,
+    src: String,
+    fnName: String,
+    inGpus: Vec (Option ForeignPtr),
+    outGpu: Option ForeignPtr,
+    scalars: Vec Float32,
+    n: Int,
+    maxEntries: Int
+): (Bool, Bool) = {
+    let (inAddrs, nIn, outAddr, scArr, nSc) = packJitArgs(inGpus, outGpu, scalars);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseJitBuffers(inAddrs, nIn, outAddr);
+            (false, false)
+        },
+        Some(ctx) -> match mapGet(ctx.jitPipelines, sig) {
+            Some(psoPtr) -> {
+                if (n > 0) encodeJitDispatchCtx(ctx, psoPtr, inAddrs, nIn, outAddr, scArr, nSc, n)
+                else releaseJitBuffers(inAddrs, nIn, outAddr);
+                (true, false)
             },
-        }
-    },
+            None -> {
+                if (vecLen(ctx.jitOwned) >= maxEntries) {
+                    clearMetalJitCacheCtx(ctx)
+                } else ();
+                match compileCustomKernelCtx(ctx, src, fnName) {
+                    Some(psoPtr) -> {
+                        mapInsert(ctx.jitPipelines, sig, psoPtr);
+                        vecPush(ctx.jitOwned, psoPtr);
+                        if (n > 0) encodeJitDispatchCtx(ctx, psoPtr, inAddrs, nIn, outAddr, scArr, nSc, n)
+                        else releaseJitBuffers(inAddrs, nIn, outAddr);
+                        (true, true)
+                    },
+                    None -> {
+                        releaseJitBuffers(inAddrs, nIn, outAddr);
+                        (false, false)
+                    },
+                }
+            },
+        },
+    })
+}
+
+pub def metalClearJitCache(): Void = match tryGetMetalActor() {
+    None -> (),
+    Some(a) -> actorAsk(a, (st: MetalActorState) -> match cellGet(st.ctx) {
+        None -> (),
+        Some(ctx) -> clearMetalJitCacheCtx(ctx),
+    }),
+}
+
+pub def metalCompileCustomKernel(src: String, fnName: String): Option Ptr = {
+    let addrOpt = actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> None,
+        Some(ctx) -> match compileCustomKernelCtx(ctx, src, fnName) {
+            Some(p) -> Some(ptrToInt(p)),
+            None -> None,
+        },
+    });
+    match addrOpt {
+        Some(addr) -> ptrFromInt(addr),
+        None -> None,
+    }
 }
 
 pub def metalDispatchJit(
@@ -680,88 +1025,75 @@ pub def metalDispatchJit(
     outGpu: Option ForeignPtr,
     scalars: Vec Float32,
     n: Int
-): Void = match getMetalCtx() {
-    None -> (),
-    Some(ctx) -> {
-        let pool = c_pool_push();
-        let cb = ensureCmdBuf(ctx);
-        let enc = msg0(cb, c_sel("computeCommandEncoder"));
-        msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
-        let selBuf = c_sel("setBuffer:offset:atIndex:");
-        let selBytes = c_sel("setBytes:length:atIndex:");
-        let nIn = vecLen(inGpus);
-        let i = cellNew(0);
-        while (cellGet(i) < nIn) {
-            let idx = cellGet(i);
-            match vecGet(inGpus, idx) {
-                Some(gOpt) -> msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, gOpt), intToI64(0), intToI64(idx)),
-                None -> (),
-            };
-            cellSet(i, idx + 1)
-        };
-        msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, outGpu), intToI64(0), intToI64(nIn));
-        let nSc = vecLen(scalars);
-        let scBytes = if (nSc > 0) nSc * 4 else 4;
-        withAlloca(scBytes, (sp) -> {
-            let k = cellNew(0);
-            while (cellGet(k) < nSc) {
-                match vecGet(scalars, cellGet(k)) {
-                    Some(v) -> scopedPtrWriteF32Le(sp, cellGet(k) * 4, v),
-                    None -> (),
-                };
-                cellSet(k, cellGet(k) + 1)
-            };
-            msg3_v_spi64i64(enc, selBytes, sp, intToI64(scBytes), intToI64(nIn + 1))
-        });
-        withAlloca(4, (nsp) -> {
-            scopedPtrWriteI32Le(nsp, 0, n);
-            msg3_v_spi64i64(enc, selBytes, nsp, intToI64(4), intToI64(nIn + 2))
-        });
-        dispatch1d(enc, n);
-        msg0_v(enc, c_sel("endEncoding"));
-        c_pool_pop(pool)
-    },
+): Void = {
+    let psoAddr = ptrToInt(pso);
+    let (inAddrs, nIn, outAddr, scArr, nSc) = packJitArgs(inGpus, outGpu, scalars);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> releaseJitBuffers(inAddrs, nIn, outAddr),
+        Some(ctx) -> match ptrFromInt(psoAddr) {
+            None -> releaseJitBuffers(inAddrs, nIn, outAddr),
+            Some(psoPtr) -> encodeJitDispatchCtx(ctx, psoPtr, inAddrs, nIn, outAddr, scArr, nSc, n),
+        },
+    })
 }
 
 pub def metalAdamwStep(
     pGpu: Option ForeignPtr, gGpu: Option ForeignPtr, mGpu: Option ForeignPtr, vGpu: Option ForeignPtr,
     poGpu: Option ForeignPtr, moGpu: Option ForeignPtr, voGpu: Option ForeignPtr,
     n: Int, lr: Float32, b1: Float32, b2: Float32, eps: Float32, wd: Float32, bc1: Float32, bc2: Float32
-): Void = match getMetalCtx() {
-    None -> (),
-    Some(ctx) -> {
-        let pool = c_pool_push();
-        let pso = getPipeline(ctx, "k_adamw");
-        let cb = ensureCmdBuf(ctx);
-        let enc = msg0(cb, c_sel("computeCommandEncoder"));
-        msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
-        let selBuf = c_sel("setBuffer:offset:atIndex:");
-        msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, pGpu), intToI64(0), intToI64(0));
-        msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, gGpu), intToI64(0), intToI64(1));
-        msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, mGpu), intToI64(0), intToI64(2));
-        msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, vGpu), intToI64(0), intToI64(3));
-        msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, poGpu), intToI64(0), intToI64(4));
-        msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, moGpu), intToI64(0), intToI64(5));
-        msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, voGpu), intToI64(0), intToI64(6));
-        withAlloca(28, (sp) -> {
-            scopedPtrWriteF32Le(sp, 0, lr);
-            scopedPtrWriteF32Le(sp, 4, b1);
-            scopedPtrWriteF32Le(sp, 8, b2);
-            scopedPtrWriteF32Le(sp, 12, eps);
-            scopedPtrWriteF32Le(sp, 16, wd);
-            scopedPtrWriteF32Le(sp, 20, bc1);
-            scopedPtrWriteF32Le(sp, 24, bc2);
-            msg3_v_spi64i64(enc, c_sel("setBytes:length:atIndex:"), sp, intToI64(28), intToI64(7))
-        });
-        dispatch1d(enc, n);
-        msg0_v(enc, c_sel("endEncoding"));
-        c_pool_pop(pool)
-    },
+): Void = {
+    let pAddr = retainGpuBufAddr(pGpu);
+    let gAddr = retainGpuBufAddr(gGpu);
+    let mAddr = retainGpuBufAddr(mGpu);
+    let vAddr = retainGpuBufAddr(vGpu);
+    let poAddr = retainGpuBufAddr(poGpu);
+    let moAddr = retainGpuBufAddr(moGpu);
+    let voAddr = retainGpuBufAddr(voGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(pAddr); releaseAddrIfNonNull(gAddr);
+            releaseAddrIfNonNull(mAddr); releaseAddrIfNonNull(vAddr);
+            releaseAddrIfNonNull(poAddr); releaseAddrIfNonNull(moAddr); releaseAddrIfNonNull(voAddr)
+        },
+        Some(ctx) -> {
+            let pool = c_pool_push();
+            let pso = getPipeline(ctx, "k_adamw");
+            let cb = ensureCmdBuf(ctx);
+            let enc = msg0(cb, c_sel("computeCommandEncoder"));
+            msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
+            let selBuf = c_sel("setBuffer:offset:atIndex:");
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, pAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, gAddr), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, mAddr), intToI64(0), intToI64(2));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, vAddr), intToI64(0), intToI64(3));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, poAddr), intToI64(0), intToI64(4));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, moAddr), intToI64(0), intToI64(5));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, voAddr), intToI64(0), intToI64(6));
+            withAlloca(28, (sp) -> {
+                scopedPtrWriteF32Le(sp, 0, lr);
+                scopedPtrWriteF32Le(sp, 4, b1);
+                scopedPtrWriteF32Le(sp, 8, b2);
+                scopedPtrWriteF32Le(sp, 12, eps);
+                scopedPtrWriteF32Le(sp, 16, wd);
+                scopedPtrWriteF32Le(sp, 20, bc1);
+                scopedPtrWriteF32Le(sp, 24, bc2);
+                msg3_v_spi64i64(enc, c_sel("setBytes:length:atIndex:"), sp, intToI64(28), intToI64(7))
+            });
+            dispatch1d(enc, n);
+            msg0_v(enc, c_sel("endEncoding"));
+            c_pool_pop(pool)
+        },
+    })
 }
 
-pub def metalUnaryFwd(op: Int, xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, n: Int): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalUnaryFwd(op: Int, xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, n: Int): Void = {
+    let xAddr = retainGpuBufAddr(xGpu);
+    let oAddr = retainGpuBufAddr(outGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(xAddr);
+            releaseAddrIfNonNull(oAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, "k_unary_fwd");
@@ -769,8 +1101,8 @@ pub def metalUnaryFwd(op: Int, xGpu: Option ForeignPtr, outGpu: Option ForeignPt
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, xGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, outGpu), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, xAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, oAddr), intToI64(0), intToI64(1));
             withAlloca(4, (sp) -> {
                 scopedPtrWriteI32Le(sp, 0, op);
                 msg3_v_spi64i64(enc, c_sel("setBytes:length:atIndex:"), sp, intToI64(4), intToI64(2))
@@ -779,11 +1111,19 @@ pub def metalUnaryFwd(op: Int, xGpu: Option ForeignPtr, outGpu: Option ForeignPt
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalUnaryBwd(op: Int, xGpu: Option ForeignPtr, yGpu: Option ForeignPtr, gyGpu: Option ForeignPtr, gxGpu: Option ForeignPtr, n: Int): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalUnaryBwd(op: Int, xGpu: Option ForeignPtr, yGpu: Option ForeignPtr, gyGpu: Option ForeignPtr, gxGpu: Option ForeignPtr, n: Int): Void = {
+    let xAddr = retainGpuBufAddr(xGpu);
+    let yAddr = retainGpuBufAddr(yGpu);
+    let gyAddr = retainGpuBufAddr(gyGpu);
+    let gxAddr = retainGpuBufAddr(gxGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(xAddr); releaseAddrIfNonNull(yAddr);
+            releaseAddrIfNonNull(gyAddr); releaseAddrIfNonNull(gxAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, "k_unary_bwd");
@@ -791,10 +1131,10 @@ pub def metalUnaryBwd(op: Int, xGpu: Option ForeignPtr, yGpu: Option ForeignPtr,
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, xGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, yGpu), intToI64(0), intToI64(1));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, gyGpu), intToI64(0), intToI64(2));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, gxGpu), intToI64(0), intToI64(3));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, xAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, yAddr), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, gyAddr), intToI64(0), intToI64(2));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, gxAddr), intToI64(0), intToI64(3));
             withAlloca(4, (sp) -> {
                 scopedPtrWriteI32Le(sp, 0, op);
                 msg3_v_spi64i64(enc, c_sel("setBytes:length:atIndex:"), sp, intToI64(4), intToI64(4))
@@ -803,11 +1143,19 @@ pub def metalUnaryBwd(op: Int, xGpu: Option ForeignPtr, yGpu: Option ForeignPtr,
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalRmsNormFwd(xGpu: Option ForeignPtr, wGpu: Option ForeignPtr, outGpu: Option ForeignPtr, rows: Int, dim: Int, eps: Float): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalRmsNormFwd(xGpu: Option ForeignPtr, wGpu: Option ForeignPtr, outGpu: Option ForeignPtr, rows: Int, dim: Int, eps: Float): Void = {
+    let xAddr = retainGpuBufAddr(xGpu);
+    let wAddr = retainGpuBufAddr(wGpu);
+    let oAddr = retainGpuBufAddr(outGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(xAddr);
+            releaseAddrIfNonNull(wAddr);
+            releaseAddrIfNonNull(oAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, "k_rms_fwd");
@@ -815,9 +1163,9 @@ pub def metalRmsNormFwd(xGpu: Option ForeignPtr, wGpu: Option ForeignPtr, outGpu
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, xGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, wGpu), intToI64(0), intToI64(1));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, outGpu), intToI64(0), intToI64(2));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, xAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, wAddr), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, oAddr), intToI64(0), intToI64(2));
             withAlloca(12, (sp) -> {
                 scopedPtrWriteI32Le(sp, 0, rows);
                 scopedPtrWriteI32Le(sp, 4, dim);
@@ -828,20 +1176,31 @@ pub def metalRmsNormFwd(xGpu: Option ForeignPtr, wGpu: Option ForeignPtr, outGpu
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalRmsNormBwd(xGpu: Option ForeignPtr, wGpu: Option ForeignPtr, gyGpu: Option ForeignPtr, gxGpu: Option ForeignPtr, gwGpu: Option ForeignPtr, rows: Int, dim: Int, eps: Float): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalRmsNormBwd(xGpu: Option ForeignPtr, wGpu: Option ForeignPtr, gyGpu: Option ForeignPtr, gxGpu: Option ForeignPtr, gwGpu: Option ForeignPtr, rows: Int, dim: Int, eps: Float): Void = {
+    let xAddr = retainGpuBufAddr(xGpu);
+    let wAddr = retainGpuBufAddr(wGpu);
+    let gyAddr = retainGpuBufAddr(gyGpu);
+    let gxAddr = retainGpuBufAddr(gxGpu);
+    let gwAddr = retainGpuBufAddr(gwGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(xAddr); releaseAddrIfNonNull(wAddr);
+            releaseAddrIfNonNull(gyAddr); releaseAddrIfNonNull(gxAddr); releaseAddrIfNonNull(gwAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
-            let (_, invOpt) = metalAllocShared(intToI64(rows) * intToI64(4));
-            let invBuf = unwrapGpuBuf(ctx, invOpt);
-            let xBuf = unwrapGpuBuf(ctx, xGpu);
-            let wBuf = unwrapGpuBuf(ctx, wGpu);
-            let gyBuf = unwrapGpuBuf(ctx, gyGpu);
-            let gxBuf = unwrapGpuBuf(ctx, gxGpu);
-            let gwBuf = unwrapGpuBuf(ctx, gwGpu);
+            let invSz = if (rows > 0) intToI64(rows) * intToI64(4) else intToI64(64);
+            let invRaw = msg2_i64(ctx.device, c_sel("newBufferWithLength:options:"), invSz, intToI64(0));
+            vecPush(ctx.tempRelease, invRaw);
+            let invBuf = Some(invRaw);
+            let xBuf = adoptRetainedBuf(ctx, xAddr);
+            let wBuf = adoptRetainedBuf(ctx, wAddr);
+            let gyBuf = adoptRetainedBuf(ctx, gyAddr);
+            let gxBuf = adoptRetainedBuf(ctx, gxAddr);
+            let gwBuf = adoptRetainedBuf(ctx, gwAddr);
             let cb = ensureCmdBuf(ctx);
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             let selBuf = c_sel("setBuffer:offset:atIndex:");
@@ -870,11 +1229,17 @@ pub def metalRmsNormBwd(xGpu: Option ForeignPtr, wGpu: Option ForeignPtr, gyGpu:
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalSoftmaxFwd(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, rows: Int, cols: Int): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalSoftmaxFwd(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, rows: Int, cols: Int): Void = {
+    let xAddr = retainGpuBufAddr(xGpu);
+    let oAddr = retainGpuBufAddr(outGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(xAddr);
+            releaseAddrIfNonNull(oAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, "k_sm_fwd");
@@ -882,8 +1247,8 @@ pub def metalSoftmaxFwd(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, rows
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, xGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, outGpu), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, xAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, oAddr), intToI64(0), intToI64(1));
             withAlloca(8, (sp) -> {
                 scopedPtrWriteI32Le(sp, 0, rows);
                 scopedPtrWriteI32Le(sp, 4, cols);
@@ -893,11 +1258,19 @@ pub def metalSoftmaxFwd(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, rows
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalSoftmaxBwd(yGpu: Option ForeignPtr, gyGpu: Option ForeignPtr, gxGpu: Option ForeignPtr, rows: Int, cols: Int): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalSoftmaxBwd(yGpu: Option ForeignPtr, gyGpu: Option ForeignPtr, gxGpu: Option ForeignPtr, rows: Int, cols: Int): Void = {
+    let yAddr = retainGpuBufAddr(yGpu);
+    let gyAddr = retainGpuBufAddr(gyGpu);
+    let gxAddr = retainGpuBufAddr(gxGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(yAddr);
+            releaseAddrIfNonNull(gyAddr);
+            releaseAddrIfNonNull(gxAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, "k_sm_bwd");
@@ -905,9 +1278,9 @@ pub def metalSoftmaxBwd(yGpu: Option ForeignPtr, gyGpu: Option ForeignPtr, gxGpu
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, yGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, gyGpu), intToI64(0), intToI64(1));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, gxGpu), intToI64(0), intToI64(2));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, yAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, gyAddr), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, gxAddr), intToI64(0), intToI64(2));
             withAlloca(8, (sp) -> {
                 scopedPtrWriteI32Le(sp, 0, rows);
                 scopedPtrWriteI32Le(sp, 4, cols);
@@ -917,11 +1290,17 @@ pub def metalSoftmaxBwd(yGpu: Option ForeignPtr, gyGpu: Option ForeignPtr, gxGpu
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalRope(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, b: Int, s: Int, h: Int, hd: Int, th: Float, bwd: Bool): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalRope(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, b: Int, s: Int, h: Int, hd: Int, th: Float, bwd: Bool): Void = {
+    let xAddr = retainGpuBufAddr(xGpu);
+    let oAddr = retainGpuBufAddr(outGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(xAddr);
+            releaseAddrIfNonNull(oAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, "k_rope");
@@ -929,8 +1308,8 @@ pub def metalRope(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, b: Int, s:
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, xGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, outGpu), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, xAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, oAddr), intToI64(0), intToI64(1));
             withAlloca(24, (sp) -> {
                 scopedPtrWriteI32Le(sp, 0, b);
                 scopedPtrWriteI32Le(sp, 4, s);
@@ -944,11 +1323,17 @@ pub def metalRope(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, b: Int, s:
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalTranspose2d(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, rows: Int, cols: Int): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalTranspose2d(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, rows: Int, cols: Int): Void = {
+    let xAddr = retainGpuBufAddr(xGpu);
+    let oAddr = retainGpuBufAddr(outGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(xAddr);
+            releaseAddrIfNonNull(oAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, "k_t2d");
@@ -956,8 +1341,8 @@ pub def metalTranspose2d(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, row
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, xGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, outGpu), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, xAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, oAddr), intToI64(0), intToI64(1));
             withAlloca(8, (sp) -> {
                 scopedPtrWriteI32Le(sp, 0, rows);
                 scopedPtrWriteI32Le(sp, 4, cols);
@@ -967,11 +1352,17 @@ pub def metalTranspose2d(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, row
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalTranspose0213(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, d0: Int, d1: Int, d2: Int, d3: Int): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalTranspose0213(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, d0: Int, d1: Int, d2: Int, d3: Int): Void = {
+    let xAddr = retainGpuBufAddr(xGpu);
+    let oAddr = retainGpuBufAddr(outGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> {
+            releaseAddrIfNonNull(xAddr);
+            releaseAddrIfNonNull(oAddr)
+        },
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, "k_t0213");
@@ -979,8 +1370,8 @@ pub def metalTranspose0213(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, d
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
             let selBuf = c_sel("setBuffer:offset:atIndex:");
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, xGpu), intToI64(0), intToI64(0));
-            msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, outGpu), intToI64(0), intToI64(1));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, xAddr), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, selBuf, adoptRetainedBuf(ctx, oAddr), intToI64(0), intToI64(1));
             withAlloca(16, (sp) -> {
                 scopedPtrWriteI32Le(sp, 0, d0);
                 scopedPtrWriteI32Le(sp, 4, d1);
@@ -992,18 +1383,20 @@ pub def metalTranspose0213(xGpu: Option ForeignPtr, outGpu: Option ForeignPtr, d
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}
 
-pub def metalCausalMaskAdd(sGpu: Option ForeignPtr, bh: Int, seq: Int): Void =
-    match getMetalCtx() {
-        None -> (),
+pub def metalCausalMaskAdd(sGpu: Option ForeignPtr, bh: Int, seq: Int): Void = {
+    let sAddr = retainGpuBufAddr(sGpu);
+    actorAsk(getMetalActor(), (st: MetalActorState) -> match getMetalCtxIn(st) {
+        None -> releaseAddrIfNonNull(sAddr),
         Some(ctx) -> {
             let pool = c_pool_push();
             let pso = getPipeline(ctx, "k_causal");
             let cb = ensureCmdBuf(ctx);
             let enc = msg0(cb, c_sel("computeCommandEncoder"));
             msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
-            msg3_v_pi64i64(enc, c_sel("setBuffer:offset:atIndex:"), unwrapGpuBuf(ctx, sGpu), intToI64(0), intToI64(0));
+            msg3_v_pi64i64(enc, c_sel("setBuffer:offset:atIndex:"), adoptRetainedBuf(ctx, sAddr), intToI64(0), intToI64(0));
             withAlloca(8, (sp) -> {
                 scopedPtrWriteI32Le(sp, 0, bh);
                 scopedPtrWriteI32Le(sp, 4, seq);
@@ -1013,4 +1406,5 @@ pub def metalCausalMaskAdd(sGpu: Option ForeignPtr, bh: Int, seq: Int): Void =
             msg0_v(enc, c_sel("endEncoding"));
             c_pool_pop(pool)
         },
-    }
+    })
+}

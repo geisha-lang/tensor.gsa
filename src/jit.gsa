@@ -9,54 +9,35 @@
 // - `checkpoint(x, fn)`: O(sqrt(L)) activation checkpointing via `customVjp`
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet, vecSet, vecClear}
-use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet}
 use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
 use std.str.intToStr
+use std.sync.{AtomicInt, atomicNew, atomicLoad, atomicAdd}
 use tensor.backend.devId
 use tensor.tensor.{
     Tensor, Tape, TapeNode, IrOp, IrInput, IrBin, IrUnary, IrScale, IrAddScalar, IrPowScalar, IrClamp, IrLeakyRelu,
     JitTrace, beginJitTrace, endJitTrace, jitStampInput,
-    allocTensorOn, detach, isMetal, isCuda, syncDevice,
-    getActiveTape, setActiveTape, beginTape, stampLeaf, recordTapeNode, runBackwardWithSeed, zerosLike
+    allocTensorOn, detach, isMetal, isCuda,
+    resolveTape, resolveJitTrace, beginTape, endTape, stampLeaf, recordTapeNode, runBackwardWithSeed, zerosLike,
+    takeAdError, recordAdError, snapshotTapeVersions, checkCapturedVersionSnap, checkTapeReadVersion
 }
-use tensor.metal.{metalCompileCustomKernel, metalDispatchJit, metalSync, metalReleasePipeline}
-use tensor.cuda.{
-    cudaJitAvailable, cudaJitCompile, cudaJitLaunchReset,
-    cudaJitLaunchPushIn, cudaJitLaunchPushSc, cudaJitLaunchRun, cudaJitClearCache
-}
+use tensor.metal.{metalJitTryDispatch, metalJitCompileAndDispatch, metalClearJitCache}
+use tensor.cuda.{cudaJitAvailable, cudaJitTryDispatch, cudaJitCompileAndDispatch, cudaClearJitCache}
 
 // ============================================================================
-// Pipeline Cache & Compile Stats (Bounded + Reclaimable)
+// Pipeline Cache & Compile Stats (Single-Owner MetalActor / CudaJitActor)
 // ============================================================================
 
-def gJitMetalPipelines: Cell (StrMap Ptr) = cellNew(strMapNew())
-def gJitMetalOwned: Vec Ptr = vecNew()
-def gJitCudaKernels: Cell (StrMap Ptr) = cellNew(strMapNew())
-def gJitCudaCount: Cell Int = cellNew(0)
 def gJitCacheMaxEntries: Int = 512
-def gJitCompileCount: Cell Int = cellNew(0)
-def gJitCacheHits: Cell Int = cellNew(0)
+def gJitCompileCount: AtomicInt = atomicNew(0)
+def gJitCacheHits: AtomicInt = atomicNew(0)
 
-pub def jitCompileCount(): Int = cellGet(gJitCompileCount)
-pub def jitCacheHits(): Int = cellGet(gJitCacheHits)
+pub def jitCompileCount(): Int = atomicLoad(gJitCompileCount)
+pub def jitCacheHits(): Int = atomicLoad(gJitCacheHits)
 
 pub def clearJitCaches(): Void = {
-    metalSync();
-    let i = cellNew(0);
-    while (cellGet(i) < vecLen(gJitMetalOwned)) {
-        match vecGet(gJitMetalOwned, cellGet(i)) {
-            Some(pso) -> metalReleasePipeline(pso),
-            None -> (),
-        };
-        cellSet(i, cellGet(i) + 1)
-    };
-    vecClear(gJitMetalOwned);
-    cellSet(gJitMetalPipelines, strMapNew());
-
-    cudaJitClearCache();
-    cellSet(gJitCudaCount, 0);
-    cellSet(gJitCudaKernels, strMapNew())
+    metalClearJitCache();
+    cudaClearJitCache()
 }
 
 // ============================================================================
@@ -413,96 +394,123 @@ def executeTraceCpu(tr: JitTrace, outId: Int, out: Tensor): Void = {
     }
 }
 
-def tryExecuteTrace(tr: JitTrace, symOut: Tensor): Option Tensor = {
-    if (isCuda(symOut.device)) {
-        let dev = devId(symOut.device);
-        let sig = intToStr(dev) + ":" + buildTraceSignature(tr, symOut.irId);
-        let kfnOpt = match strMapGet(cellGet(gJitCudaKernels), sig) {
-            Some(cached) -> {
-                cellSet(gJitCacheHits, cellGet(gJitCacheHits) + 1);
-                Some(cached)
-            },
-            None -> {
-                if (cellGet(gJitCudaCount) >= gJitCacheMaxEntries) clearJitCaches() else ();
-                let src = emitCudaKernel(tr, symOut.irId);
-                match cudaJitCompile(dev, src, "k_jit") {
-                    Some(compiled) -> {
-                        strMapInsert(cellGet(gJitCudaKernels), sig, compiled);
-                        cellSet(gJitCudaCount, cellGet(gJitCudaCount) + 1);
-                        cellSet(gJitCompileCount, cellGet(gJitCompileCount) + 1);
-                        Some(compiled)
-                    },
-                    None -> None,
-                }
-            },
+def allInputsMatchNumel(tr: JitTrace, targetNumel: Int): Bool = {
+    let ok = cellNew(true);
+    let i = cellNew(0);
+    while (cellGet(i) < vecLen(tr.inputs) && cellGet(ok)) {
+        match vecGet(tr.inputs, cellGet(i)) {
+            Some(t) -> if (t.numel != targetNumel) cellSet(ok, false) else (),
+            None -> (),
         };
-        match kfnOpt {
-            None -> None,
-            Some(kfn) -> {
-                let out = allocTensorOn(symOut.shape, symOut.device);
-                if (out.numel == 0) Some(out)
-                else {
-                    cudaJitLaunchReset();
-                    let i = cellNew(0);
-                    while (cellGet(i) < vecLen(tr.inputs)) {
-                        match vecGet(tr.inputs, cellGet(i)) {
-                            Some(t) -> cudaJitLaunchPushIn(t.buf),
-                            None -> (),
-                        };
-                        cellSet(i, cellGet(i) + 1)
-                    };
-                    let s = cellNew(0);
-                    while (cellGet(s) < vecLen(tr.scalars)) {
-                        match vecGet(tr.scalars, cellGet(s)) {
-                            Some(v) -> cudaJitLaunchPushSc(v),
-                            None -> (),
-                        };
-                        cellSet(s, cellGet(s) + 1)
-                    };
-                    if (cudaJitLaunchRun(dev, kfn, out.buf, out.numel)) Some(out) else None
+        cellSet(i, cellGet(i) + 1)
+    };
+    cellGet(ok)
+}
+
+// Verify storage versions of all trace inputs actually reachable from `outId`
+// (so fused JIT inside `checkpoint` still detects in-place mutations of detached outer weights
+// while leaving unused outer parameters free to mutate).
+def checkReachableInputVersions(tr: JitTrace, outId: Int): Void = {
+    let n = vecLen(tr.nodes);
+    if (outId < 0 || outId >= n) ()
+    else {
+        let used = arrayNew(n, false);
+        arraySet(used, outId, true);
+        let k = cellNew(outId);
+        while (cellGet(k) >= 0) {
+            let idx = cellGet(k);
+            if (arrayGet(used, idx)) {
+                match vecGet(tr.nodes, idx) {
+                    Some(IrInput(slot)) -> match vecGet(tr.inputs, slot) {
+                        Some(inp) -> checkTapeReadVersion(inp),
+                        None -> (),
+                    },
+                    Some(IrBin(_, a, b)) -> {
+                        if (a >= 0 && a < n) arraySet(used, a, true) else ();
+                        if (b >= 0 && b < n) arraySet(used, b, true) else ()
+                    },
+                    Some(IrUnary(_, a)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    Some(IrScale(a, _)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    Some(IrAddScalar(a, _)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    Some(IrPowScalar(a, _)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    Some(IrClamp(a, _, _)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    Some(IrLeakyRelu(a, _)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    None -> (),
                 }
-            },
+            } else ();
+            cellSet(k, idx - 1)
+        }
+    }
+}
+
+def tryExecuteTrace(tr: JitTrace, symOut: Tensor): Option Tensor = {
+    if (!allInputsMatchNumel(tr, symOut.numel)) None
+    else {
+        checkReachableInputVersions(tr, symOut.irId);
+        if (isCuda(symOut.device)) {
+        let out = allocTensorOn(symOut.shape, symOut.device);
+        if (out.numel == 0) Some(out)
+        else {
+            let dev = devId(symOut.device);
+            let sig = intToStr(dev) + ":" + buildTraceSignature(tr, symOut.irId);
+            let inBufs = vecNew();
+            let i0 = cellNew(0);
+            while (cellGet(i0) < vecLen(tr.inputs)) {
+                match vecGet(tr.inputs, cellGet(i0)) {
+                    Some(t) -> vecPush(inBufs, t.buf),
+                    None -> (),
+                };
+                cellSet(i0, cellGet(i0) + 1)
+            };
+            match cudaJitTryDispatch(dev, sig, inBufs, out.buf, tr.scalars, out.numel) {
+                Some(ranOk) -> {
+                    if (ranOk) {
+                        let _ = atomicAdd(gJitCacheHits, 1);
+                        Some(out)
+                    } else None
+                },
+                None -> {
+                    let src = emitCudaKernel(tr, symOut.irId);
+                    let (ranOk, didCompile) = cudaJitCompileAndDispatch(
+                        dev, sig, src, "k_jit", inBufs, out.buf, tr.scalars, out.numel, gJitCacheMaxEntries
+                    );
+                    if (ranOk) {
+                        if (didCompile) { let _ = atomicAdd(gJitCompileCount, 1); () }
+                        else { let _ = atomicAdd(gJitCacheHits, 1); () };
+                        Some(out)
+                    } else None
+                },
+            }
         }
     } else if (isMetal(symOut.device)) {
-        let sig = buildTraceSignature(tr, symOut.irId);
-        let psoOpt = match strMapGet(cellGet(gJitMetalPipelines), sig) {
-            Some(cached) -> {
-                cellSet(gJitCacheHits, cellGet(gJitCacheHits) + 1);
-                Some(cached)
-            },
-            None -> {
-                if (vecLen(gJitMetalOwned) >= gJitCacheMaxEntries) clearJitCaches() else ();
+        let out = allocTensorOn(symOut.shape, symOut.device);
+        if (!isMetal(out.device)) None
+        else if (out.numel == 0) Some(out)
+        else {
+            let sig = buildTraceSignature(tr, symOut.irId);
+            let inGpus = vecNew();
+            let i = cellNew(0);
+            while (cellGet(i) < vecLen(tr.inputs)) {
+                match vecGet(tr.inputs, cellGet(i)) {
+                    Some(t) -> vecPush(inGpus, t.gpuBuf),
+                    None -> (),
+                };
+                cellSet(i, cellGet(i) + 1)
+            };
+            if (metalJitTryDispatch(sig, inGpus, out.gpuBuf, tr.scalars, out.numel)) {
+                let _ = atomicAdd(gJitCacheHits, 1);
+                Some(out)
+            } else {
                 let src = emitMslKernel(tr, symOut.irId);
-                match metalCompileCustomKernel(src, "k_jit") {
-                    Some(compiled) -> {
-                        strMapInsert(cellGet(gJitMetalPipelines), sig, compiled);
-                        vecPush(gJitMetalOwned, compiled);
-                        cellSet(gJitCompileCount, cellGet(gJitCompileCount) + 1);
-                        Some(compiled)
-                    },
-                    None -> None,
-                }
-            },
-        };
-        match psoOpt {
-            None -> None,
-            Some(pso) -> {
-                let out = allocTensorOn(symOut.shape, symOut.device);
-                if (out.numel == 0) Some(out)
-                else {
-                    let inGpus = vecNew();
-                    let i = cellNew(0);
-                    while (cellGet(i) < vecLen(tr.inputs)) {
-                        match vecGet(tr.inputs, cellGet(i)) {
-                            Some(t) -> vecPush(inGpus, t.gpuBuf),
-                            None -> (),
-                        };
-                        cellSet(i, cellGet(i) + 1)
-                    };
-                    metalDispatchJit(pso, inGpus, out.gpuBuf, tr.scalars, out.numel);
+                let (ok, didCompile) = metalJitCompileAndDispatch(
+                    sig, src, "k_jit", inGpus, out.gpuBuf, tr.scalars, out.numel, gJitCacheMaxEntries
+                );
+                if (ok) {
+                    if (didCompile) { let _ = atomicAdd(gJitCompileCount, 1); () }
+                    else { let _ = atomicAdd(gJitCacheHits, 1); () };
                     Some(out)
-                }
-            },
+                } else None
+            }
         }
     } else {
         // Short CPU elementwise chains run faster via dedicated tight eager loops than per-node interpretation.
@@ -513,6 +521,7 @@ def tryExecuteTrace(tr: JitTrace, symOut: Tensor): Option Tensor = {
             Some(out)
         }
     }
+    }
 }
 
 // ============================================================================
@@ -520,7 +529,13 @@ def tryExecuteTrace(tr: JitTrace, symOut: Tensor): Option Tensor = {
 // ============================================================================
 
 def jitUnsupported(t: Tensor): Bool =
-    t.nodeId >= 0 || (isCuda(t.device) && !cudaJitAvailable())
+    t.nodeId >= 0 || t.isSymbolic || (isCuda(t.device) && !cudaJitAvailable())
+
+def jitOutputValid(tr: JitTrace, symOut: Tensor): Bool =
+    !cellGet(tr.aborted) && symOut.irId >= 0 && match resolveJitTrace(symOut) {
+        Some(otr) -> otr.id == tr.id,
+        None -> false,
+    }
 
 pub def jit1(a: Tensor, f: Tensor -> Tensor): Tensor =
     if (jitUnsupported(a)) f(a)
@@ -528,8 +543,9 @@ pub def jit1(a: Tensor, f: Tensor -> Tensor): Tensor =
         let tr = beginJitTrace();
         let sa = jitStampInput(tr, a);
         let symOut = f(sa);
-        endJitTrace();
-        if (cellGet(tr.aborted) || symOut.irId < 0) f(a)
+        let okOut = jitOutputValid(tr, symOut);
+        endJitTrace(tr);
+        if (!okOut) f(a)
         else match tryExecuteTrace(tr, symOut) {
             Some(out) -> out,
             None -> f(a),
@@ -543,8 +559,9 @@ pub def jit2(a: Tensor, b: Tensor, f: (Tensor, Tensor) -> Tensor): Tensor =
         let sa = jitStampInput(tr, a);
         let sb = jitStampInput(tr, b);
         let symOut = f(sa, sb);
-        endJitTrace();
-        if (cellGet(tr.aborted) || symOut.irId < 0) f(a, b)
+        let okOut = jitOutputValid(tr, symOut);
+        endJitTrace(tr);
+        if (!okOut) f(a, b)
         else match tryExecuteTrace(tr, symOut) {
             Some(out) -> out,
             None -> f(a, b),
@@ -559,8 +576,9 @@ pub def jit3(a: Tensor, b: Tensor, c: Tensor, f: (Tensor, Tensor, Tensor) -> Ten
         let sb = jitStampInput(tr, b);
         let sc = jitStampInput(tr, c);
         let symOut = f(sa, sb, sc);
-        endJitTrace();
-        if (cellGet(tr.aborted) || symOut.irId < 0) f(a, b, c)
+        let okOut = jitOutputValid(tr, symOut);
+        endJitTrace(tr);
+        if (!okOut) f(a, b, c)
         else match tryExecuteTrace(tr, symOut) {
             Some(out) -> out,
             None -> f(a, b, c),
@@ -569,49 +587,78 @@ pub def jit3(a: Tensor, b: Tensor, c: Tensor, f: (Tensor, Tensor, Tensor) -> Ten
 
 // Activation Checkpointing: discards intermediate activations during forward pass
 // and recomputes `fn` on a local tape during backward (O(sqrt(L)) memory)!
-// Correctly propagates gradients to both `x` AND any outer-tape parameters captured by `fn`.
+// Correctly propagates gradients to both `x` AND any outer-tape parameters captured by `fn`,
+// and detects in-place mutations to `x` or any captured outer-tape tensor before backward.
 pub def checkpoint(x: Tensor, fn: Tensor -> Tensor): Tensor = {
-    let outerTape = getActiveTape();
+    let outerTape = resolveTape(x);
     match outerTape {
         None -> fn(x),
         Some(outerTp) -> {
             let nOuter = vecLen(outerTp.nodes);
-            setActiveTape(None);
+            let savedXVer = cellGet(x.version);
+            let verSnap = snapshotTapeVersions(outerTp);
+            let prevRec = cellGet(outerTp.recording);
+            cellSet(outerTp.recording, false);
             let xd = detach(x);
             let out = fn(xd);
-            setActiveTape(outerTape);
+            cellSet(outerTp.recording, prevRec);
             let xid = x.nodeId;
-            recordTapeNode(out, (gOut: Tensor) -> {
-                let prev = getActiveTape();
-                let localTp = beginTape();
-                // Reserve slots 0..nOuter-1 as passive leaves so closure-captured outer-tape
-                // parameters accumulate their gradients directly at their outer nodeId!
-                let p = cellNew(0);
-                while (cellGet(p) < nOuter) {
-                    vecPush(localTp.nodes, TapeNode { bwd: (_) -> Nil });
-                    cellSet(p, cellGet(p) + 1)
-                };
-                let xLeaf = stampLeaf(localTp, xd);
-                let recomputed = fn(xLeaf);
-                let localGrads = runBackwardWithSeed(localTp, recomputed, gOut);
-                setActiveTape(prev);
-                let contribs = cellNew(Nil);
-                if (xid >= 0) {
-                    let gx = match vecGet(localGrads, xLeaf.nodeId) {
-                        Some(Some(g)) -> g,
-                        _ -> zerosLike(xd),
+            recordTapeNode(outerTp, out, (gOut: Tensor) -> {
+                if (cellGet(x.version) != savedXVer) {
+                    recordAdError(outerTp, "in-place modification of tensor required by checkpoint recomputation");
+                    Nil
+                } else {
+                    let localTp = beginTape();
+                    // Reserve slots 0..nOuter-1 as passive leaves so closure-captured outer-tape
+                    // parameters accumulate their gradients directly at their outer nodeId!
+                    let p = cellNew(0);
+                    while (cellGet(p) < nOuter) {
+                        vecPush(localTp.nodes, TapeNode { bwd: (_) -> Nil });
+                        let vCell = match vecGet(outerTp.nodeVersions, cellGet(p)) {
+                            Some(vc) -> vc,
+                            None -> cellNew(0),
+                        };
+                        vecPush(localTp.nodeVersions, vCell);
+                        cellSet(p, cellGet(p) + 1)
                     };
-                    cellSet(contribs, Cons((xid, gx), cellGet(contribs)))
-                } else ();
-                let oid = cellNew(0);
-                while (cellGet(oid) < nOuter) {
-                    match vecGet(localGrads, cellGet(oid)) {
-                        Some(Some(gCap)) -> cellSet(contribs, Cons((cellGet(oid), gCap), cellGet(contribs))),
-                        _ -> (),
+                    let prevRedir = cellGet(outerTp.redirect);
+                    let prevSnap = cellGet(outerTp.redirectVerSnap);
+                    cellSet(outerTp.redirect, Some(localTp));
+                    cellSet(outerTp.redirectVerSnap, Some(verSnap));
+                    let xLeaf = stampLeaf(localTp, xd);
+                    let recomputed = fn(xLeaf);
+                    let localGrads = runBackwardWithSeed(localTp, recomputed, gOut);
+                    cellSet(outerTp.redirect, prevRedir);
+                    cellSet(outerTp.redirectVerSnap, prevSnap);
+                    match takeAdError(localTp) {
+                        Some(msg) -> recordAdError(outerTp, msg),
+                        None -> (),
                     };
-                    cellSet(oid, cellGet(oid) + 1)
-                };
-                cellGet(contribs)
+                    endTape(localTp);
+                    let contribs = cellNew(Nil);
+                    if (xid >= 0) {
+                        let gx = match vecGet(localGrads, xLeaf.nodeId) {
+                            Some(Some(g)) -> g,
+                            _ -> zerosLike(xd),
+                        };
+                        cellSet(contribs, Cons((xid, gx), cellGet(contribs)))
+                    } else ();
+                    let oid = cellNew(0);
+                    while (cellGet(oid) < nOuter) {
+                        let id = cellGet(oid);
+                        match vecGet(localGrads, id) {
+                            Some(Some(gCap)) -> {
+                                if (!checkCapturedVersionSnap(outerTp, verSnap, id)) {
+                                    recordAdError(outerTp, "in-place modification of captured tensor required by checkpoint recomputation")
+                                } else ();
+                                cellSet(contribs, Cons((id, gCap), cellGet(contribs)))
+                            },
+                            _ -> (),
+                        };
+                        cellSet(oid, id + 1)
+                    };
+                    cellGet(contribs)
+                }
             })
         },
     }

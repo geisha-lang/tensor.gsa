@@ -5,7 +5,12 @@
 // to avoid per-call `_setjmp` + `gc_enter_blocking/leave_blocking` overhead.
 // Only blocking sync / D2H / H2D / host-compute calls use regular `extern`.
 
-use std.option.Option
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecLen, vecGet}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapClear}
+use std.sync.{MVar, mvarNew, mvarTake, mvarPut}
+use std.actor.{Actor, actorSpawn, actorAsk}
+use sys.ffi.ptrFromInt
 
 extern noalloc "gs_cu_device_count" def c_raw_cu_device_count(): Int32
 extern noalloc "gs_cu_set_bf16" def c_raw_cu_set_bf16(enabled: Int32): Void
@@ -97,9 +102,12 @@ extern noalloc "gs_cu_jit_available" def c_raw_cu_jit_available(): Int32
 extern "gs_cu_jit_compile" def c_raw_cu_jit_compile(dev: Int32, src: String, fnName: String): Option Ptr
 extern noalloc "gs_cu_jit_launch_reset" def c_cu_jit_launch_reset(): Void
 extern noalloc "gs_cu_jit_launch_push_in" def c_cu_jit_launch_push_in(p: ScopedPtr): Void
+extern noalloc "gs_cu_jit_launch_push_in" def c_cu_jit_launch_push_in_ptr(p: Ptr): Void
 extern noalloc "gs_cu_jit_launch_push_sc" def c_cu_jit_launch_push_sc(v: Float32): Void
 extern noalloc "gs_cu_jit_launch_run" def c_raw_cu_jit_launch_run(dev: Int32, fn: Ptr, out: ScopedPtr, n: Int32): Int32
+extern noalloc "gs_cu_jit_launch_run" def c_raw_cu_jit_launch_run_ptr(dev: Int32, fn: Ptr, out: Ptr, n: Int32): Int32
 extern "gs_cu_jit_clear_cache" def c_cu_jit_clear_cache(): Void
+extern noalloc "gc_foreign_ptr_get" def c_cuda_fp_raw(fp: ForeignPtr): Ptr
 extern noalloc "gs_cu_gradclip_batch_reset" def c_cu_gradclip_batch_reset(): Void
 extern noalloc "gs_cu_gradclip_batch_push" def c_cu_gradclip_batch_push(g: ScopedPtr, go: ScopedPtr, n: Int64): Void
 extern noalloc "gs_cu_gradclip_batch_run" def c_raw_cu_gradclip_batch_run(dev: Int32, maxNorm: Float32): Void
@@ -246,15 +254,32 @@ def c_cu_gemm_nt_fp8(dev: Int, m: Int, n: Int, k: Int, x: ScopedPtr, w: ScopedPt
     i32ToInt(c_raw_cu_gemm_nt_fp8(intToI32(dev), intToI32(m), intToI32(n), intToI32(k), x, w, wScaleDev, out))
 
 // ============================================================================
-// Public Geisha Wrappers
+// Public Geisha Wrappers (Serialized over shared CUDA C scratch/batch state)
 // ============================================================================
 
+def gCudaLock: MVar Void = mvarNew(())
+
+// Serialize access to process-global CUDA C scratch/batch state (`g_reduce_buf`,
+// `g_valid_buf`, `g_adamw_items`, `g_clip_items`, `g_cublas`, `g_lowp_mutex` paths).
+// `MVar` waits via GC-safe OS condvar (no work-helping), so non-reentrant FFI calls
+// inside `withCudaLock` cannot deadlock.
+def withCudaLock(f: () -> a): a = {
+    let _ = mvarTake(gCudaLock);
+    let r = f();
+    mvarPut(gCudaLock, ());
+    r
+}
+
 pub def cudaDeviceCount(): Int = c_cu_device_count()
-pub def setCudaBf16(enabled: Bool): Void = c_cu_set_bf16(if (enabled) 1 else 0)
+pub def setCudaBf16(enabled: Bool): Void = withCudaLock(() -> c_cu_set_bf16(if (enabled) 1 else 0))
 
 pub def cudaAllocBuf(dev: Int, nbytes: Int64): ForeignPtr = {
+    if (dev < 0 || dev >= 16) {
+        printLn("[tensor.cuda] FATAL: CUDA device id out of supported range [0, 15]");
+        sys.proc.exit(1)
+    } else ();
     let nb = if (nbytes > intToI64(0)) nbytes else intToI64(4);
-    let ptr = c_cu_alloc(dev, nb);
+    let ptr = withCudaLock(() -> c_cu_alloc(dev, nb));
     foreignPtrNew(ptr, c_cu_free_fn(), nb)
 }
 
@@ -273,10 +298,10 @@ pub def cudaD2d(dev: Int, dst: ForeignPtr, src: ForeignPtr, nbytes: Int64): Void
     c_cu_d2d(dev, dst, src, nbytes)
 
 pub def cudaSgemm(dev: Int, ta: Bool, tb: Bool, m: Int, n: Int, k: Int, alpha: Float32, a: ForeignPtr, b: ForeignPtr, beta: Float32, c: ForeignPtr): Void =
-    c_cu_sgemm(dev, if (ta) 1 else 0, if (tb) 1 else 0, m, n, k, alpha, a, b, beta, c)
+    withCudaLock(() -> c_cu_sgemm(dev, if (ta) 1 else 0, if (tb) 1 else 0, m, n, k, alpha, a, b, beta, c))
 
 pub def cudaBgemm(dev: Int, batch: Int, ta: Bool, tb: Bool, m: Int, n: Int, k: Int, alpha: Float32, a: ForeignPtr, b: ForeignPtr, beta: Float32, c: ForeignPtr): Void =
-    c_cu_bgemm(dev, batch, if (ta) 1 else 0, if (tb) 1 else 0, m, n, k, alpha, a, b, beta, c)
+    withCudaLock(() -> c_cu_bgemm(dev, batch, if (ta) 1 else 0, if (tb) 1 else 0, m, n, k, alpha, a, b, beta, c))
 
 pub def cudaFill(dev: Int, dst: ForeignPtr, n: Int, v: Float32): Void = c_cu_fill(dev, dst, intToI64(n), v)
 pub def cudaCopy(dev: Int, dst: ForeignPtr, src: ForeignPtr, n: Int): Void = c_cu_copy(dev, dst, src, intToI64(n))
@@ -305,8 +330,8 @@ pub def cudaSliceAxisBwd(dev: Int, gy: ForeignPtr, gx: ForeignPtr, outer: Int, i
 pub def cudaSumAxis(dev: Int, x: ForeignPtr, o: ForeignPtr, outer: Int, dim: Int, inner: Int): Void = c_cu_sum_ax(dev, x, o, outer, dim, inner)
 pub def cudaMaxAxis(dev: Int, x: ForeignPtr, o: ForeignPtr, outer: Int, dim: Int, inner: Int): Void = c_cu_max_ax(dev, x, o, outer, dim, inner)
 pub def cudaMaxAxisBwd(dev: Int, x: ForeignPtr, gy: ForeignPtr, gx: ForeignPtr, outer: Int, dim: Int, inner: Int): Void = c_cu_max_ax_b(dev, x, gy, gx, outer, dim, inner)
-pub def cudaSumAll(dev: Int, x: ForeignPtr, n: Int): Float = c_cu_sum_all(dev, x, intToI64(n))
-pub def cudaSumSq(dev: Int, x: ForeignPtr, n: Int): Float = c_cu_sum_sq(dev, x, intToI64(n))
+pub def cudaSumAll(dev: Int, x: ForeignPtr, n: Int): Float = withCudaLock(() -> c_cu_sum_all(dev, x, intToI64(n)))
+pub def cudaSumSq(dev: Int, x: ForeignPtr, n: Int): Float = withCudaLock(() -> c_cu_sum_sq(dev, x, intToI64(n)))
 
 pub def cudaRmsNormFwd(dev: Int, x: ForeignPtr, w: ForeignPtr, o: ForeignPtr, rows: Int, dim: Int, eps: Float): Void = c_cu_rms_f(dev, x, w, o, rows, dim, floatToF32(eps))
 pub def cudaRmsNormBwd(dev: Int, x: ForeignPtr, w: ForeignPtr, gy: ForeignPtr, gx: ForeignPtr, gw: ForeignPtr, rows: Int, dim: Int, eps: Float): Void = c_cu_rms_b(dev, x, w, gy, gx, gw, rows, dim, floatToF32(eps))
@@ -319,11 +344,11 @@ pub def cudaSoftmaxBwd(dev: Int, y: ForeignPtr, gy: ForeignPtr, gx: ForeignPtr, 
 pub def cudaLogSumExpFwd(dev: Int, x: ForeignPtr, o: ForeignPtr, rows: Int, cols: Int): Void = c_cu_lse_f(dev, x, o, rows, cols)
 pub def cudaLogSumExpBwd(dev: Int, x: ForeignPtr, lse: ForeignPtr, gy: ForeignPtr, gx: ForeignPtr, rows: Int, cols: Int): Void = c_cu_lse_b(dev, x, lse, gy, gx, rows, cols)
 pub def cudaCrossEntropyFwd(dev: Int, logits: ForeignPtr, targets: ForeignPtr, lseOut: ForeignPtr, rows: Int, vocab: Int, ignoreIdx: Int): (Float, Int) =
-    withAlloca(4, (vp) -> {
+    withCudaLock(() -> withAlloca(4, (vp) -> {
         let loss = c_cu_ce_f(dev, logits, targets, lseOut, vp, rows, vocab, ignoreIdx);
         let valid = scopedPtrReadI32Le(vp, 0);
         (loss, valid)
-    })
+    }))
 pub def cudaCrossEntropyBwd(dev: Int, logits: ForeignPtr, lse: ForeignPtr, targets: ForeignPtr, gLoss: Float, gl: ForeignPtr, rows: Int, vocab: Int, ignoreIdx: Int, valid: Int): Void =
     c_cu_ce_b(dev, logits, lse, targets, floatToF32(gLoss), gl, rows, vocab, ignoreIdx, valid)
 pub def cudaEmbeddingFwd(dev: Int, tab: ForeignPtr, ids: ForeignPtr, o: ForeignPtr, nIds: Int, dim: Int): Void = c_cu_emb_f(dev, tab, ids, o, nIds, dim)
@@ -341,35 +366,249 @@ pub def cudaAdamwStep(
     lr: Float32, b1: Float32, b2: Float32, eps: Float32, wd: Float32, bc1: Float32, bc2: Float32
 ): Void = c_cu_adamw(dev, p, g, m, v, po, mo, vo, intToI64(n), lr, b1, b2, eps, wd, bc1, bc2)
 
-pub def cudaAdamwBatchReset(): Void = c_cu_adamw_batch_reset()
-pub def cudaAdamwBatchPush(
-    p: ForeignPtr, g: ForeignPtr, m: ForeignPtr, v: ForeignPtr,
-    po: ForeignPtr, mo: ForeignPtr, vo: ForeignPtr, n: Int
-): Void = c_cu_adamw_batch_push(p, g, m, v, po, mo, vo, intToI64(n))
-pub def cudaAdamwBatchRun(
-    dev: Int, lr: Float32, b1: Float32, b2: Float32, eps: Float32, wd: Float32, bc1: Float32, bc2: Float32
-): Void = c_cu_adamw_batch_run(dev, lr, b1, b2, eps, wd, bc1, bc2)
+// Atomic multi-tensor AdamW batch under `gCudaLock` (prevents bypassing batch lock).
+pub def cudaAdamwBatchApply(
+    dev: Int,
+    pBufs: Vec ForeignPtr, gBufs: Vec ForeignPtr, mBufs: Vec ForeignPtr, vBufs: Vec ForeignPtr,
+    pOutBufs: Vec ForeignPtr, mOutBufs: Vec ForeignPtr, vOutBufs: Vec ForeignPtr,
+    numels: Vec Int,
+    lr: Float32, b1: Float32, b2: Float32, eps: Float32, wd: Float32, bc1: Float32, bc2: Float32
+): Void = withCudaLock(() -> {
+    c_cu_adamw_batch_reset();
+    let n = vecLen(pBufs);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        match (vecGet(pBufs, idx), vecGet(gBufs, idx), vecGet(mBufs, idx), vecGet(vBufs, idx)) {
+            (Some(p), Some(g), Some(m), Some(v)) ->
+                match (vecGet(pOutBufs, idx), vecGet(mOutBufs, idx), vecGet(vOutBufs, idx), vecGet(numels, idx)) {
+                    (Some(po), Some(mo), Some(vo), Some(ne)) ->
+                        c_cu_adamw_batch_push(p, g, m, v, po, mo, vo, intToI64(ne)),
+                    _ -> (),
+                },
+            _ -> (),
+        };
+        cellSet(i, idx + 1)
+    };
+    c_cu_adamw_batch_run(dev, lr, b1, b2, eps, wd, bc1, bc2);
+    c_cu_sync(dev)
+})
+
+// Atomic multi-tensor grad-clip batch under `gCudaLock` (prevents bypassing batch lock).
+pub def cudaGradClipBatchApply(
+    dev: Int,
+    gBufs: Vec ForeignPtr,
+    gOutBufs: Vec ForeignPtr,
+    numels: Vec Int,
+    maxNorm: Float
+): Void = withCudaLock(() -> {
+    c_cu_gradclip_batch_reset();
+    let n = vecLen(gBufs);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        match (vecGet(gBufs, idx), vecGet(gOutBufs, idx), vecGet(numels, idx)) {
+            (Some(g), Some(go), Some(ne)) -> c_cu_gradclip_batch_push(g, go, intToI64(ne)),
+            _ -> (),
+        };
+        cellSet(i, idx + 1)
+    };
+    c_cu_gradclip_batch_run(dev, floatToF32(maxNorm));
+    c_cu_sync(dev)
+})
+
+def cudaForeignPtrAddr(fp: ForeignPtr): Int64 =
+    withForeignPtr(fp, (_) -> ptrToInt(c_cuda_fp_raw(fp)))
+
+// ============================================================================
+// Actor-Serialized CUDA NVRTC JIT Cache & Dispatch (Single Owner, GC-Pinned)
+// ============================================================================
+
+data CudaJitState {
+    cudaKernels: Map String Int64,
+    cudaCount: Cell Int,
+}
+
+def gCudaJitSlot: MVar (Option (Actor CudaJitState)) = mvarNew(None)
+
+def getCudaJitActor(): Actor CudaJitState = {
+    let cur = mvarTake(gCudaJitSlot);
+    match cur {
+        Some(a) -> {
+            mvarPut(gCudaJitSlot, Some(a));
+            a
+        },
+        None -> {
+            let a = actorSpawn(() -> CudaJitState {
+                cudaKernels: mapNew(),
+                cudaCount: cellNew(0),
+            });
+            mvarPut(gCudaJitSlot, Some(a));
+            a
+        },
+    }
+}
+
+def tryGetCudaJitActor(): Option (Actor CudaJitState) = {
+    let cur = mvarTake(gCudaJitSlot);
+    mvarPut(gCudaJitSlot, cur);
+    cur
+}
+
+def clearCudaJitState(st: CudaJitState): Void = {
+    c_cu_jit_clear_cache();
+    cellSet(st.cudaCount, 0);
+    mapClear(st.cudaKernels)
+}
+
+def runCudaJitDispatch(
+    dev: Int,
+    kfn: Ptr,
+    inAddrs: ImmArray Int64,
+    nIn: Int,
+    outAddr: Int64,
+    scArr: ImmArray Float32,
+    nSc: Int,
+    nElem: Int
+): Bool = {
+    c_cu_jit_launch_reset();
+    let ii = cellNew(0);
+    while (cellGet(ii) < nIn) {
+        match ptrFromInt(immArrayGet(inAddrs, cellGet(ii))) {
+            Some(p) -> c_cu_jit_launch_push_in_ptr(p),
+            None -> (),
+        };
+        cellSet(ii, cellGet(ii) + 1)
+    };
+    let ss = cellNew(0);
+    while (cellGet(ss) < nSc) {
+        c_cu_jit_launch_push_sc(immArrayGet(scArr, cellGet(ss)));
+        cellSet(ss, cellGet(ss) + 1)
+    };
+    let ok = match ptrFromInt(outAddr) {
+        Some(p) -> i32ToInt(c_raw_cu_jit_launch_run_ptr(intToI32(dev), kfn, p, intToI32(nElem))) != 0,
+        None -> false,
+    };
+    // Synchronize before returning so the kernel never outlives its CUmodule or pinned buffers.
+    c_cu_sync(dev);
+    ok
+}
+
+def packCudaJitArgs(
+    inBufs: Vec ForeignPtr,
+    outBuf: ForeignPtr,
+    scalars: Vec Float32
+): (ImmArray Int64, Int, Int64, ImmArray Float32, Int) = {
+    let nIn = vecLen(inBufs);
+    let inMut = arrayNew(if (nIn > 0) nIn else 1, intToI64(0));
+    let i0 = cellNew(0);
+    while (cellGet(i0) < nIn) {
+        let idx = cellGet(i0);
+        match vecGet(inBufs, idx) {
+            Some(fp) -> arraySet(inMut, idx, cudaForeignPtrAddr(fp)),
+            None -> (),
+        };
+        cellSet(i0, idx + 1)
+    };
+    let nSc = vecLen(scalars);
+    let scMut = arrayNew(if (nSc > 0) nSc else 1, floatToF32(0.0));
+    let s0 = cellNew(0);
+    while (cellGet(s0) < nSc) {
+        let idx = cellGet(s0);
+        match vecGet(scalars, idx) {
+            Some(v) -> arraySet(scMut, idx, v),
+            None -> (),
+        };
+        cellSet(s0, idx + 1)
+    };
+    (arrayFreeze(inMut), nIn, cudaForeignPtrAddr(outBuf), arrayFreeze(scMut), nSc)
+}
 
 pub def cudaJitAvailable(): Bool = c_cu_jit_available() != 0
-pub def cudaJitCompile(dev: Int, src: String, fnName: String): Option Ptr = c_cu_jit_compile(dev, src, fnName)
-pub def cudaJitLaunchReset(): Void = c_cu_jit_launch_reset()
-pub def cudaJitLaunchPushIn(p: ForeignPtr): Void = c_cu_jit_launch_push_in(p)
-pub def cudaJitLaunchPushSc(v: Float32): Void = c_cu_jit_launch_push_sc(v)
-pub def cudaJitLaunchRun(dev: Int, fn: Ptr, out: ForeignPtr, n: Int): Bool = c_cu_jit_launch_run(dev, fn, out, n) != 0
-pub def cudaJitClearCache(): Void = c_cu_jit_clear_cache()
 
-pub def cudaGradClipBatchReset(): Void = c_cu_gradclip_batch_reset()
-pub def cudaGradClipBatchPush(g: ForeignPtr, go: ForeignPtr, n: Int): Void = c_cu_gradclip_batch_push(g, go, intToI64(n))
-pub def cudaGradClipBatchRun(dev: Int, maxNorm: Float): Void = c_cu_gradclip_batch_run(dev, floatToF32(maxNorm))
+// Atomic cache-hit dispatch inside `CudaJitActor` (zero CUDA codegen on hit).
+// Explicitly GC-pins `inBufs` and `outBuf` across the synchronous `actorAsk` + `cudaSync`.
+pub def cudaJitTryDispatch(
+    dev: Int,
+    sig: String,
+    inBufs: Vec ForeignPtr,
+    outBuf: ForeignPtr,
+    scalars: Vec Float32,
+    nElem: Int
+): Option Bool = {
+    let pinIn = gcPin(inBufs);
+    let pinOut = gcPin(outBuf);
+    let (inAddrs, nIn, outAddr, scArr, nSc) = packCudaJitArgs(inBufs, outBuf, scalars);
+    let res = actorAsk(getCudaJitActor(), (st: CudaJitState) ->
+        match mapGet(st.cudaKernels, sig) {
+            Some(cached) -> match ptrFromInt(cached) {
+                Some(kfn) -> Some(runCudaJitDispatch(dev, kfn, inAddrs, nIn, outAddr, scArr, nSc, nElem)),
+                None -> None,
+            },
+            None -> None,
+        }
+    );
+    gcUnpin(pinOut);
+    gcUnpin(pinIn);
+    res
+}
+
+// Atomic check-or-compile + bounded eviction + dispatch inside `CudaJitActor`.
+// Returns `(dispatchedOk, didCompile)`.
+pub def cudaJitCompileAndDispatch(
+    dev: Int,
+    sig: String,
+    src: String,
+    fnName: String,
+    inBufs: Vec ForeignPtr,
+    outBuf: ForeignPtr,
+    scalars: Vec Float32,
+    nElem: Int,
+    maxEntries: Int
+): (Bool, Bool) = {
+    let pinIn = gcPin(inBufs);
+    let pinOut = gcPin(outBuf);
+    let (inAddrs, nIn, outAddr, scArr, nSc) = packCudaJitArgs(inBufs, outBuf, scalars);
+    let res = actorAsk(getCudaJitActor(), (st: CudaJitState) ->
+        match mapGet(st.cudaKernels, sig) {
+            Some(cached) -> match ptrFromInt(cached) {
+                Some(kfn) -> (runCudaJitDispatch(dev, kfn, inAddrs, nIn, outAddr, scArr, nSc, nElem), false),
+                None -> (false, false),
+            },
+            None -> {
+                if (cellGet(st.cudaCount) >= maxEntries) {
+                    clearCudaJitState(st)
+                } else ();
+                match c_cu_jit_compile(dev, src, fnName) {
+                    Some(compiled) -> {
+                        let addr = ptrToInt(compiled);
+                        mapInsert(st.cudaKernels, sig, addr);
+                        cellSet(st.cudaCount, cellGet(st.cudaCount) + 1);
+                        (runCudaJitDispatch(dev, compiled, inAddrs, nIn, outAddr, scArr, nSc, nElem), true)
+                    },
+                    None -> (false, false),
+                }
+            },
+        }
+    );
+    gcUnpin(pinOut);
+    gcUnpin(pinIn);
+    res
+}
+
+pub def cudaClearJitCache(): Void = match tryGetCudaJitActor() {
+    Some(a) -> actorAsk(a, (st: CudaJitState) -> clearCudaJitState(st)),
+    None -> (),
+}
 
 /// Query CUDA device compute capability as `major * 10 + minor` (e.g. 80=A100, 89=L4, 90=H100, 120=RTX PRO 6000).
-pub def cudaComputeCap(dev: Int): Int = c_cu_compute_cap(dev)
+pub def cudaComputeCap(dev: Int): Int = withCudaLock(() -> c_cu_compute_cap(dev))
 /// Returns true if the CUDA device supports native BF16 Tensor Core GEMM (SM80+).
-pub def cudaBf16NativeSupported(dev: Int): Bool = c_cu_bf16_native_supported(dev) != 0
+pub def cudaBf16NativeSupported(dev: Int): Bool = withCudaLock(() -> c_cu_bf16_native_supported(dev) != 0)
 /// Returns true if the CUDA device supports native FP8 (E4M3) Tensor Core GEMM (SM89+).
-pub def cudaFp8Supported(dev: Int): Bool = c_cu_fp8_supported(dev) != 0
+pub def cudaFp8Supported(dev: Int): Bool = withCudaLock(() -> c_cu_fp8_supported(dev) != 0)
 /// Returns true if the most recent `cudaGemmNTFp8` call on `dev` executed on the native cuBLASLt FP8 path (false if it fell back).
-pub def cudaFp8LastUsedNative(dev: Int): Bool = c_cu_fp8_last_used_native(dev) != 0
+pub def cudaFp8LastUsedNative(dev: Int): Bool = withCudaLock(() -> c_cu_fp8_last_used_native(dev) != 0)
 
 /// Allocate a device buffer for `numel` BF16 elements (`numel * 2` bytes).
 pub def cudaAllocBf16(dev: Int, numel: Int): ForeignPtr =
@@ -404,7 +643,7 @@ pub def cudaGemmNTBf16(dev: Int, m: Int, n: Int, k: Int, xF32: ForeignPtr, wBf16
     requireCudaI32Dim("cudaGemmNTBf16.m", m);
     requireCudaI32Dim("cudaGemmNTBf16.n", n);
     requireCudaI32Dim("cudaGemmNTBf16.k", k);
-    requireCudaOk("cudaGemmNTBf16", c_cu_gemm_nt_bf16(dev, m, n, k, xF32, wBf16, outF32))
+    requireCudaOk("cudaGemmNTBf16", withCudaLock(() -> c_cu_gemm_nt_bf16(dev, m, n, k, xF32, wBf16, outF32)))
 }
 
 /// Native BF16 Tensor Core GEMM: `out[m, n] = xF32[m, k] @ wBf16[k, n]` (FP32 output; used for backward wrt activation).
@@ -412,16 +651,16 @@ pub def cudaGemmNNBf16(dev: Int, m: Int, n: Int, k: Int, xF32: ForeignPtr, wBf16
     requireCudaI32Dim("cudaGemmNNBf16.m", m);
     requireCudaI32Dim("cudaGemmNNBf16.n", n);
     requireCudaI32Dim("cudaGemmNNBf16.k", k);
-    requireCudaOk("cudaGemmNNBf16", c_cu_gemm_nn_bf16(dev, m, n, k, xF32, wBf16, outF32))
+    requireCudaOk("cudaGemmNNBf16", withCudaLock(() -> c_cu_gemm_nn_bf16(dev, m, n, k, xF32, wBf16, outF32)))
 }
 
 /// Dynamically quantize `n` FP32 elements on CUDA to FP8 (E4M3) + per-tensor device float32 scale.
 pub def cudaQuantizeFp8E4M3(dev: Int, srcF32: ForeignPtr, dstFp8: ForeignPtr, dstScaleDev: ForeignPtr, n: Int): Void =
-    requireCudaOk("cudaQuantizeFp8E4M3", c_cu_quantize_fp8_e4m3(dev, srcF32, dstFp8, dstScaleDev, intToI64(n)))
+    requireCudaOk("cudaQuantizeFp8E4M3", withCudaLock(() -> c_cu_quantize_fp8_e4m3(dev, srcF32, dstFp8, dstScaleDev, intToI64(n))))
 
 /// Dynamically quantize `n` BF16 elements on CUDA directly to FP8 (E4M3) + per-tensor device float32 scale (no FP32 expansion).
 pub def cudaBf16ToFp8E4M3(dev: Int, srcBf16: ForeignPtr, dstFp8: ForeignPtr, dstScaleDev: ForeignPtr, n: Int): Void =
-    requireCudaOk("cudaBf16ToFp8E4M3", c_cu_bf16_to_fp8_e4m3(dev, srcBf16, dstFp8, dstScaleDev, intToI64(n)))
+    requireCudaOk("cudaBf16ToFp8E4M3", withCudaLock(() -> c_cu_bf16_to_fp8_e4m3(dev, srcBf16, dstFp8, dstScaleDev, intToI64(n))))
 
 /// Dequantize `n` FP8 (E4M3) elements on CUDA using device float32 scale into FP32.
 pub def cudaDequantizeFp8E4M3(dev: Int, srcFp8: ForeignPtr, scaleDev: ForeignPtr, dstF32: ForeignPtr, n: Int): Void =
@@ -433,5 +672,5 @@ pub def cudaGemmNTFp8(dev: Int, m: Int, n: Int, k: Int, xF32: ForeignPtr, wFp8: 
     requireCudaI32Dim("cudaGemmNTFp8.m", m);
     requireCudaI32Dim("cudaGemmNTFp8.n", n);
     requireCudaI32Dim("cudaGemmNTFp8.k", k);
-    requireCudaOk("cudaGemmNTFp8", c_cu_gemm_nt_fp8(dev, m, n, k, xF32, wFp8, wScaleDev, outF32))
+    requireCudaOk("cudaGemmNTFp8", withCudaLock(() -> c_cu_gemm_nt_fp8(dev, m, n, k, xF32, wFp8, wScaleDev, outF32)))
 }

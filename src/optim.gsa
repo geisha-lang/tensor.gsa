@@ -8,10 +8,7 @@ use tensor.backend.{devId}
 use tensor.tensor.{Tensor, zerosLike, allocTensorOn, dimAt, adamwStepRaw, detach, isMetal, isCuda}
 use tensor.cpu.cpuAdamwStep
 use tensor.metal.metalAdamwStep
-use tensor.cuda.{
-    cudaAdamwStep, cudaAdamwBatchReset, cudaAdamwBatchPush, cudaAdamwBatchRun,
-    cudaGradClipBatchReset, cudaGradClipBatchPush, cudaGradClipBatchRun
-}
+use tensor.cuda.{cudaAdamwStep, cudaAdamwBatchApply, cudaGradClipBatchApply}
 use tensor.ops.{add, mul, scale, matmul, transpose2d, l2NormFloat}
 use tensor.ad.{Params, mapParams, zipParams, collectParams, gradNorm}
 
@@ -40,20 +37,24 @@ pub def clipGradNorm(grads, maxNorm): forall m. (Params m) => (m, Float) -> m = 
     };
     if (cellGet(allSameCuda)) {
         let outVec = vecNew();
-        cudaGradClipBatchReset();
-        let i = cellNew(0);
-        while (cellGet(i) < n) {
-            match vecGet(gVec, cellGet(i)) {
+        let gBufs = vecNew();
+        let gOutBufs = vecNew();
+        let numels = vecNew();
+        let iAlloc = cellNew(0);
+        while (cellGet(iAlloc) < n) {
+            match vecGet(gVec, cellGet(iAlloc)) {
                 Some(g) -> {
                     let gOut = allocTensorOn(g.shape, g.device);
-                    cudaGradClipBatchPush(g.buf, gOut.buf, g.numel);
-                    vecPush(outVec, gOut)
+                    vecPush(outVec, gOut);
+                    vecPush(gBufs, g.buf);
+                    vecPush(gOutBufs, gOut.buf);
+                    vecPush(numels, g.numel)
                 },
                 None -> (),
             };
-            cellSet(i, cellGet(i) + 1)
+            cellSet(iAlloc, cellGet(iAlloc) + 1)
         };
-        cudaGradClipBatchRun(cellGet(cuDev), maxNorm);
+        cudaGradClipBatchApply(cellGet(cuDev), gBufs, gOutBufs, numels, maxNorm);
         rebuildFromVec(grads, outVec)
     } else {
         let gn = gradNorm(grads);
@@ -169,25 +170,42 @@ pub def adamwStep(cfg, st, model, grads): forall m. (Params m) => (AdamWConfig, 
             };
 
             if (cellGet(allSameCuda) && n > 1) {
-                cudaAdamwBatchReset();
-                let i = cellNew(0);
-                while (cellGet(i) < n) {
-                    let idx = cellGet(i);
+                let pBufs = vecNew();
+                let gBufs = vecNew();
+                let mBufs = vecNew();
+                let vBufs = vecNew();
+                let pOutBufs = vecNew();
+                let mOutBufs = vecNew();
+                let vOutBufs = vecNew();
+                let numels = vecNew();
+                let iAlloc = cellNew(0);
+                while (cellGet(iAlloc) < n) {
+                    let idx = cellGet(iAlloc);
                     match (vecGet(pVec, idx), vecGet(gVec, idx), vecGet(mVec, idx), vecGet(vVec, idx)) {
                         (Some(p), Some(g), Some(m), Some(v)) -> {
                             let pOut = allocTensorOn(p.shape, p.device);
                             let mOut = allocTensorOn(m.shape, m.device);
                             let vOut = allocTensorOn(v.shape, v.device);
-                            cudaAdamwBatchPush(p.buf, g.buf, m.buf, v.buf, pOut.buf, mOut.buf, vOut.buf, p.numel);
                             vecPush(pOutVec, pOut);
                             vecPush(mOutVec, mOut);
-                            vecPush(vOutVec, vOut)
+                            vecPush(vOutVec, vOut);
+                            vecPush(pBufs, p.buf);
+                            vecPush(gBufs, g.buf);
+                            vecPush(mBufs, m.buf);
+                            vecPush(vBufs, v.buf);
+                            vecPush(pOutBufs, pOut.buf);
+                            vecPush(mOutBufs, mOut.buf);
+                            vecPush(vOutBufs, vOut.buf);
+                            vecPush(numels, p.numel)
                         },
                         _ -> (),
                     };
-                    cellSet(i, idx + 1)
+                    cellSet(iAlloc, idx + 1)
                 };
-                cudaAdamwBatchRun(cellGet(cuDev), lr32, b132, b232, eps32, wd32, bc1, bc2)
+                cudaAdamwBatchApply(
+                    cellGet(cuDev), pBufs, gBufs, mBufs, vBufs, pOutBufs, mOutBufs, vOutBufs, numels,
+                    lr32, b132, b232, eps32, wd32, bc1, bc2
+                )
             } else {
                 let i = cellNew(0);
                 while (cellGet(i) < n) {

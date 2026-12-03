@@ -9,6 +9,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listLen}
 use std.str.{strContains}
+use std.task.{spawn, waitAll}
 use sys.fs.removeFile
 use sys.io.eprintLn
 use sys.proc.exit
@@ -19,7 +20,8 @@ use tensor.cuda.{cudaDeviceCount, cudaComputeCap, cudaBf16NativeSupported, cudaF
 use tensor.tensor.{
     Tensor, Bf16Weight, Fp8Weight, toBf16Weight, bf16WeightFromRawBytes, bf16WeightToTensor,
     toFp8Weight, bf16ToFp8Weight, fp8WeightToTensor, fp8WeightScale,
-    fromList, fromI32List, fromI32ListOn, randnOn, zeros, zerosOn, ones, toDevice, getAt, item,
+    fromList, fromI32List, fromI32ListOn, randnOn, zeros, zerosOn, ones, fullOn, toDevice, getAt, item,
+    detach, toList, toImmArray, fromImmArray, fromImmArrayOn, customVjp,
     shapeProd, shapeEq, normalizeAxis, tryBroadcastShape, broadcastStrides, axpyInPlace
 }
 use tensor.ops.{
@@ -32,7 +34,7 @@ use tensor.ops.{
 }
 use tensor.jit.{jit1, jit2, jitCompileCount, jitCacheHits, checkpoint, clearJitCaches}
 use tensor.ad.{Params, valueAndGrad, tryValueAndGrad, paramCount}
-use tensor.nn.{LMConfig, CausalLM, rngNew, initCausalLM, causalLMFwd}
+use tensor.nn.{LMConfig, CausalLM, rngNew, initLinear, initCausalLM, causalLMFwd}
 use tensor.optim.{
     defaultAdamW, adamwInit, adamwStep,
     defaultMuon, muonInit, muonStep, clipGradNorm, cosineLr
@@ -854,6 +856,409 @@ def testFastUnaryAccuracy(): Result Void String = {
     Ok(())
 }
 
+def runOneParallelTrainJob(seed: Int, xArr: ImmArray Float32, yArr: ImmArray Float32): (Float, ImmArray Float32) = {
+    let x = fromImmArray([8, 6], xArr);
+    let y = fromImmArray([8, 2], yArr);
+    let r0 = rngNew(seed);
+    let (l1, r1) = initLinear(6, 12, true, Cpu, r0);
+    let (l2, _) = initLinear(12, 2, true, Cpu, r1);
+    let netCell = cellNew(OpsNet { x: l1.weight, w: l2.weight, b: match l1.bias { Some(bv) -> bv, None -> zeros([12]) } });
+    let cfg = defaultAdamW(0.05);
+    let stCell = cellNew(adamwInit(cellGet(netCell)));
+    let lastLoss = cellNew(0.0);
+    let step = cellNew(0);
+    while (cellGet(step) < 12) {
+        let cur = cellGet(netCell);
+        let (lv, grads) = valueAndGrad(cur, (m: OpsNet) -> {
+            let h1 = checkpoint(add(matmulNT(x, m.x), m.b), (u) -> silu(u));
+            let pred = matmulNT(h1, m.w);
+            mseLoss(pred, y)
+        });
+        let (nextM, nextSt) = adamwStep(cfg, cellGet(stCell), cur, clipGradNorm(grads, 1.0));
+        cellSet(netCell, nextM);
+        cellSet(stCell, nextSt);
+        cellSet(lastLoss, lv);
+        cellSet(step, cellGet(step) + 1)
+    };
+    let finalM = cellGet(netCell);
+    let _ = jit1(finalM.x, (t) -> addScalar(scale(silu(t), 0.5), 0.1));
+    (cellGet(lastLoss), toImmArray(finalM.w))
+}
+
+def testParallelAutodiff(): Result Void String = {
+    let xArr = toImmArray(randnOn([8, 6], intToI64(4101), 0.5, Cpu));
+    let yArr = toImmArray(randnOn([8, 2], intToI64(4102), 0.5, Cpu));
+
+    // Reference sequential runs for 4 independent seeds
+    let ref0 = runOneParallelTrainJob(101, xArr, yArr);
+    let ref1 = runOneParallelTrainJob(202, xArr, yArr);
+    let ref2 = runOneParallelTrainJob(303, xArr, yArr);
+    let ref3 = runOneParallelTrainJob(404, xArr, yArr);
+
+    // Concurrent `std.task.spawn` runs across worker threads (verifies zero global AD/JIT/Metal taint)
+    let t0 = spawn(() -> runOneParallelTrainJob(101, xArr, yArr));
+    let t1 = spawn(() -> runOneParallelTrainJob(202, xArr, yArr));
+    let t2 = spawn(() -> runOneParallelTrainJob(303, xArr, yArr));
+    let t3 = spawn(() -> runOneParallelTrainJob(404, xArr, yArr));
+    let parRes = waitAll([t0, t1, t2, t3]);
+
+    let checkOne = (name: String, expected: (Float, ImmArray Float32), actual: (Float, ImmArray Float32)) -> {
+        let (el, ew) = expected;
+        let (al, aw) = actual;
+        let n = immArrayLen(ew);
+        let ok = cellNew(absF(el - al) < 1.0e-12 && n == immArrayLen(aw));
+        let i = cellNew(0);
+        while (cellGet(i) < n) {
+            let idx = cellGet(i);
+            if (absF(f32ToFloat(immArrayGet(ew, idx)) - f32ToFloat(immArrayGet(aw, idx))) > 1.0e-6) {
+                cellSet(ok, false)
+            } else ();
+            cellSet(i, idx + 1)
+        };
+        assertTrue(name, cellGet(ok))
+    };
+
+    let _ = match parRes {
+        Cons(p0, Cons(p1, Cons(p2, Cons(p3, Nil)))) -> {
+            let _ = checkOne("parallel_ad_seed_0", ref0, p0)?;
+            let _ = checkOne("parallel_ad_seed_1", ref1, p1)?;
+            let _ = checkOne("parallel_ad_seed_2", ref2, p2)?;
+            checkOne("parallel_ad_seed_3", ref3, p3)
+        },
+        _ -> Err("parallel_ad_result_count"),
+    }?;
+
+    // Also verify concurrent `parTabulate` calling `valueAndGrad`
+    let losses = parTabulate(8, (i) -> {
+        let (lv, _) = runOneParallelTrainJob(500 + i * 17, xArr, yArr);
+        lv
+    });
+    let _ = assertTrue("parallel_ad_tabulate_len", immArrayLen(losses) == 8 && immArrayGet(losses, 0) > 0.0)?;
+
+    // Also verify concurrent Metal actor serialization + concurrent Metal JIT & clearJitCaches stress
+    let _ = (if (metalAvailable()) {
+        let m0 = spawn(() -> {
+            let a = toDevice(fromList([4, 4], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]), Metal(0));
+            let b = toDevice(ones([4, 4]), Metal(0));
+            item(sumAll(matmul(a, b)))
+        });
+        let m1 = spawn(() -> {
+            let a = toDevice(fromList([4, 4], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]), Metal(0));
+            let b = toDevice(ones([4, 4]), Metal(0));
+            item(sumAll(matmul(a, b)))
+        });
+        let _ = match waitAll([m0, m1]) {
+            Cons(v0, Cons(v1, Nil)) -> assertTrue("parallel_metal_actor_parity", absF(v0 - 544.0) < 1.0e-2 && absF(v1 - 544.0) < 1.0e-2),
+            _ -> Err("parallel_metal_count"),
+        }?;
+        // Stress Metal JIT dispatch interleaved with `clearJitCaches()` across tasks (zero UAF / deadlock)
+        let j0 = spawn(() -> {
+            let x = toDevice(fromList([8], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]), Metal(0));
+            let ok = cellNew(true);
+            let k = cellNew(0);
+            while (cellGet(k) < 12) {
+                let y = jit1(x, (t) -> addScalar(scale(t, 2.0), 1.0));
+                if (absF(item(sumAll(y)) - 80.0) > 1.0e-2) cellSet(ok, false) else ();
+                cellSet(k, cellGet(k) + 1)
+            };
+            cellGet(ok)
+        });
+        let j1 = spawn(() -> {
+            let k = cellNew(0);
+            while (cellGet(k) < 6) {
+                clearJitCaches();
+                cellSet(k, cellGet(k) + 1)
+            };
+            true
+        });
+        let j2 = spawn(() -> {
+            let x = toDevice(fromList([8], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]), Metal(0));
+            let ok = cellNew(true);
+            let k = cellNew(0);
+            while (cellGet(k) < 12) {
+                let y = jit1(x, (t) -> addScalar(scale(t, 3.0), -1.0));
+                if (absF(item(sumAll(y)) - 100.0) > 1.0e-2) cellSet(ok, false) else ();
+                cellSet(k, cellGet(k) + 1)
+            };
+            cellGet(ok)
+        });
+        match waitAll([j0, j1, j2]) {
+            Cons(o0, Cons(o1, Cons(o2, Nil))) -> assertTrue("parallel_metal_jit_clear_stress", o0 && o1 && o2),
+            _ -> Err("parallel_metal_jit_count"),
+        }
+    } else Ok(()))?;
+    Ok(())
+}
+
+def testRound2AstraRegressions(): Result Void String = {
+    // 1. Cross-tape AD isolation: inner*outer, outer*inner, inner returning outer, ended-tape * new-tape
+    let gInnerOuter = cellNew(-999.0);
+    let gOuterInner = cellNew(-999.0);
+    let gReturnOuter = cellNew(-999.0);
+    let leaked = cellNew(zeros([1]));
+    let (_, gOuterMain) = valueAndGrad(fromList([1], [3.0]), (outer) -> {
+        cellSet(leaked, outer);
+        let (_, g1) = valueAndGrad(fromList([1], [5.0]), (inner) -> sumAll(mul(inner, outer)));
+        cellSet(gInnerOuter, item(g1));
+        let (_, g2) = valueAndGrad(fromList([1], [5.0]), (inner) -> sumAll(mul(outer, inner)));
+        cellSet(gOuterInner, item(g2));
+        let (_, g3) = valueAndGrad(fromList([1], [5.0]), (_inner) -> sumAll(outer));
+        cellSet(gReturnOuter, item(g3));
+        sumAll(scale(outer, 4.0))
+    });
+    let _ = assertTrue("cross_tape_inner_mul_outer", absF(cellGet(gInnerOuter) - 3.0) < 1.0e-5)?;
+    let _ = assertTrue("cross_tape_outer_mul_inner", absF(cellGet(gOuterInner) - 3.0) < 1.0e-5)?;
+    let _ = assertTrue("cross_tape_return_outer_zero_grad", absF(cellGet(gReturnOuter)) < 1.0e-5)?;
+    let _ = assertTrue("cross_tape_outer_grad_intact", absF(item(gOuterMain) - 4.0) < 1.0e-5)?;
+    // Ended tape tensor mixed with new tape parameter must be treated as constant
+    let endedTensor = cellGet(leaked);
+    let (_, gWithEnded) = valueAndGrad(fromList([1], [7.0]), (p) -> sumAll(mul(endedTensor, p)));
+    let _ = assertTrue("ended_tape_tensor_treated_as_const", absF(item(gWithEnded) - 3.0) < 1.0e-5)?;
+
+    // 2. Nested JIT cross-trace isolation: 3 + (5*3 + 3) == 21; inner returning outer symbolic == 3
+    let nested1 = jit1(fromList([1], [3.0]), (x) ->
+        add(x, jit1(fromList([1], [5.0]), (y) -> add(mul(y, x), x)))
+    );
+    let _ = assertTrue("nested_jit_cross_trace_value", absF(item(nested1) - 21.0) < 1.0e-5)?;
+    let nested2 = jit1(fromList([1], [3.0]), (x) ->
+        jit1(fromList([1], [5.0]), (_y) -> x)
+    );
+    let _ = assertTrue("nested_jit_return_outer_sym", absF(item(nested2) - 3.0) < 1.0e-5)?;
+
+    // 3. Symbolic JIT export & non-JIT op safety (zero OOB read on placeholder storage, clean fallback)
+    let big = fromList([8], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    let rImm = jit1(big, (s) -> {
+        let s2 = add(s, s);
+        let a = toImmArray(s2);
+        let aDet = toImmArray(detach(s2));
+        let aResh = toImmArray(reshape(s2, [4, 2]));
+        let v7 = getAt(s2, 7);
+        let lstLen = listLen(toList(s2));
+        if (immArrayLen(a) == 8 && immArrayLen(aDet) == 8 && immArrayLen(aResh) == 8 && lstLen == 8 && absF(v7 - 16.0) < 1.0e-5) s2
+        else zeros([8])
+    });
+    let _ = assertTrue("jit_symbolic_export_fallback", absF(item(sumAll(rImm)) - 72.0) < 1.0e-4)?;
+    let rSum = jit1(big, (s) -> sumAll(add(s, s)));
+    let _ = assertTrue("jit_symbolic_nonjit_op_fallback", absF(item(rSum) - 72.0) < 1.0e-4)?;
+
+    // 4. `checkpoint` in-place mutation detection (input `x` and captured outer param `w` vs unrelated `u`)
+    let ckMutX = tryValueAndGrad(fromList([2], [2.0, 3.0]), (x) -> {
+        let y = checkpoint(x, (u) -> mul(u, u));
+        axpyInPlace(1.0, ones([2]), x);
+        sumAll(y)
+    });
+    let _ = assertTrue("checkpoint_inplace_x_detected", match ckMutX { Err(_) -> true, Ok(_) -> false })?;
+
+    let ckMutCap = tryValueAndGrad(
+        OpsNet { x: fromList([2], [2.0, 3.0]), w: fromList([2], [4.0, 5.0]), b: fromList([2], [1.0, 1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> mul(u, m.w));
+            axpyInPlace(1.0, ones([2]), m.w);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_inplace_captured_w_detected", match ckMutCap { Err(_) -> true, Ok(_) -> false })?;
+
+    let ckMutUnrel = tryValueAndGrad(
+        OpsNet { x: fromList([2], [2.0, 3.0]), w: fromList([2], [4.0, 5.0]), b: fromList([2], [1.0, 1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> mul(u, m.w));
+            axpyInPlace(1.0, ones([2]), m.b);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_unrelated_inplace_ok", match ckMutUnrel {
+        Ok((_, g)) -> absF(getAt(g.x, 0) - 4.0) < 1.0e-5 && absF(getAt(g.w, 1) - 3.0) < 1.0e-5,
+        Err(_) -> false,
+    })?;
+
+    // 5. `fromImmArray` / `toImmArray` empty `[0]` and 2D roundtrip
+    let emptyT = fromImmArray([0], toImmArray(zeros([0])));
+    let _ = assertTrue("imm_array_empty_roundtrip", emptyT.numel == 0 && immArrayLen(toImmArray(emptyT)) == 0)?;
+    let t2d = fromList([2, 3], [1.0, -2.0, 3.5, 4.0, 0.0, -6.25]);
+    let arr2d = toImmArray(t2d);
+    let rt2d = fromImmArrayOn([2, 3], arr2d, if (metalAvailable()) Metal(0) else Cpu);
+    let _ = assertTrue("imm_array_2d_roundtrip", absF(getAt(rt2d, 2) - 3.5) < 1.0e-6 && absF(getAt(rt2d, 5) + 6.25) < 1.0e-6)?;
+
+    // 6. Positional `customVjp` API check (2 inputs) + gradient count mismatch error
+    let (_, gCvjp) = valueAndGrad(
+        OpsNet { x: fromList([1], [2.0]), w: fromList([1], [5.0]), b: fromList([1], [0.0]) },
+        (m: OpsNet) -> {
+            let out = fullOn([1], item(m.x) * item(m.w), Cpu);
+            let y = customVjp([m.x, m.w], out, (g: Tensor) -> [scale(g, 5.0), scale(g, 2.0)]);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("positional_custom_vjp", absF(item(gCvjp.x) - 5.0) < 1.0e-5 && absF(item(gCvjp.w) - 2.0) < 1.0e-5)?;
+
+    let badCvjp = tryValueAndGrad(
+        OpsNet { x: fromList([1], [2.0]), w: fromList([1], [5.0]), b: fromList([1], [0.0]) },
+        (m: OpsNet) -> {
+            let out = fullOn([1], item(m.x) * item(m.w), Cpu);
+            let y = customVjp([m.x, m.w], out, (g: Tensor) -> [scale(g, 5.0)]);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("custom_vjp_grad_count_mismatch_err", match badCvjp { Err(_) -> true, Ok(_) -> false })?;
+
+    // 7. Round 2 Astra probes:
+    // (a) Legal `fromImmArray(y.shape, toImmArray(square(x)))` inside `jit1` must fall back cleanly (= 13.0)
+    let rRtImm = jit1(fromList([2], [2.0, 3.0]), (s) -> {
+        let y = square(s);
+        let y2 = fromImmArray(y.shape, toImmArray(y));
+        sumAll(y2)
+    });
+    let _ = assertTrue("jit_to_from_imm_roundtrip_fallback", absF(item(rRtImm) - 13.0) < 1.0e-5)?;
+
+    // (b) `valueAndGrad(square(t), ...)` inside `jit1` must abort trace and match eager (= 21.0)
+    let jitAdFn = (t: Tensor) -> {
+        let (_, g) = valueAndGrad(square(t), (u: Tensor) -> square(u));
+        addScalar(addScalar(addScalar(addScalar(t, item(g)), 0.0), 0.0), 0.0)
+    };
+    let eagerAd = item(jitAdFn(fromList([1], [3.0])));
+    let jitAd = item(jit1(fromList([1], [3.0]), jitAdFn));
+    let _ = assertTrue("jit_inner_valueAndGrad_parity", absF(eagerAd - 21.0) < 1.0e-5 && absF(jitAd - 21.0) < 1.0e-5)?;
+
+    // (c) `checkpoint` closure reading captured outer param via `item(w)` detects in-place mutation of `w`
+    let ckScalarCap = tryValueAndGrad(
+        OpsNet { x: fromList([1], [3.0]), w: fromList([1], [5.0]), b: fromList([1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> scale(u, item(m.w)));
+            axpyInPlace(1.0, m.w, m.w);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_inplace_scalar_read_detected", match ckScalarCap { Err(_) -> true, Ok(_) -> false })?;
+
+    // 8. Round 3 Astra probes:
+    // (a) Data-dependent shape read inside `jit2`: lenT=[2], dataT=[2,3] -> materialize real 2.0 & [2,3] -> sum = 5.0
+    let dynLenRes = jit2(fromList([1], [2.0]), fromList([2], [2.0, 3.0]), (lenT, dataT) -> {
+        let k = floatToInt(item(lenT));
+        sumAll(fromImmArray([k], toImmArray(dataT)))
+    });
+    let _ = assertTrue("jit2_data_dependent_item_materialize", absF(item(dynLenRes) - 5.0) < 1.0e-5)?;
+    let dynComputedRes = jit2(fromList([1], [1.0]), fromList([2], [2.0, 3.0]), (lenT, dataT) -> {
+        let k = floatToInt(item(addScalar(lenT, 1.0)));
+        sumAll(fromImmArray([k], toImmArray(square(dataT))))
+    });
+    let _ = assertTrue("jit2_computed_dag_materialize", absF(item(dynComputedRes) - 13.0) < 1.0e-5)?;
+
+    // (b) `checkpoint` closure using `detach(w)` detects in-place mutation of `w`
+    let ckDetachCap = tryValueAndGrad(
+        OpsNet { x: fromList([1], [3.0]), w: fromList([1], [5.0]), b: fromList([1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> mul(u, detach(m.w)));
+            axpyInPlace(1.0, m.w, m.w);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_inplace_detached_w_detected", match ckDetachCap { Err(_) -> true, Ok(_) -> false })?;
+
+    // (c) `checkpoint` closure using `matmulNTBf16(u, toBf16Weight(w))` detects in-place mutation of `w`
+    let ckBf16Cap = tryValueAndGrad(
+        OpsNet { x: fromList([1, 1], [3.0]), w: fromList([1, 1], [5.0]), b: fromList([1, 1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> matmulNTBf16(u, toBf16Weight(m.w)));
+            axpyInPlace(1.0, m.w, m.w);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_inplace_bf16_w_detected", match ckBf16Cap { Err(_) -> true, Ok(_) -> false })?;
+
+    // (d) `checkpoint` closure with `detach(w)` + unused `b` mutated still succeeds with dx=5, dw=0
+    let ckDetachOk = tryValueAndGrad(
+        OpsNet { x: fromList([1], [3.0]), w: fromList([1], [5.0]), b: fromList([1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> mul(u, detach(m.w)));
+            axpyInPlace(1.0, ones([1]), m.b);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_detached_w_unused_b_ok", match ckDetachOk {
+        Ok((_, g)) -> absF(item(g.x) - 5.0) < 1.0e-5 && absF(item(g.w)) < 1.0e-5,
+        Err(_) -> false,
+    })?;
+
+    // 9. Round 4 Astra probes:
+    // (a) `checkpoint` closure with ops purely on `detach(w)` (`mul(u, square(detach(w)))`) detects w mutation
+    let ckDetachSq = tryValueAndGrad(
+        OpsNet { x: fromList([1], [3.0]), w: fromList([1], [5.0]), b: fromList([1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> mul(u, square(detach(m.w))));
+            axpyInPlace(1.0, m.w, m.w);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_inplace_square_detached_w_detected", match ckDetachSq { Err(_) -> true, Ok(_) -> false })?;
+
+    // (b) Local `axpyInPlace` on symbolic intermediate inside `jit2` shares materialized storage (sum = 5.0)
+    let jitInPlaceRes = jit2(fromList([1], [1.0]), fromList([2], [2.0, 3.0]), (header, payload) -> {
+        let width = square(header);
+        axpyInPlace(1.0, ones([1]), width);
+        let k = floatToInt(item(width));
+        sumAll(fromImmArray([k], toImmArray(payload)))
+    });
+    let _ = assertTrue("jit2_local_inplace_materialize_parity", absF(item(jitInPlaceRes) - 5.0) < 1.0e-5)?;
+
+    // (c) Backend-exact numerical parity on `exp(100.0)` inside `jit2` host read (no +Inf divergence vs cpuUnaryFwd)
+    let jitExpParity = jit2(fromList([1], [100.0]), fromList([2], [2.0, 3.0]), (bigX, payload) -> {
+        let e = exp(bigX);
+        let k = if (item(e) < 2.0e38) 2 else 1;
+        sumAll(fromImmArray([k], toImmArray(payload)))
+    });
+    let _ = assertTrue("jit2_exp100_backend_exact_parity", absF(item(jitExpParity) - 5.0) < 1.0e-5)?;
+
+    // (d) Heterogeneous `jit2` where unused shorter input must not OOB-read on fused CPU path
+    let hetJit = jit2(fromList([1], [9.0]), fromList([6], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), (_shortIn, longIn) ->
+        addScalar(scale(addScalar(scale(addScalar(longIn, 1.0), 2.0), 1.0), 1.0), 0.0)
+    );
+    let _ = assertTrue("jit2_heterogeneous_input_no_oob", absF(item(sumAll(hetJit)) - 60.0) < 1.0e-4)?;
+
+    // 10. Round 5 Astra probes:
+    // (a) `checkpoint` with fused `jit1(detach(w), ...)` (>4 nodes) detects in-place w mutation
+    let ckFusedJit = tryValueAndGrad(
+        OpsNet { x: fromList([1], [3.0]), w: fromList([1], [5.0]), b: fromList([1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> {
+                let wSq = jit1(detach(m.w), (t) -> scale(addScalar(scale(square(t), 1.0), 0.0), 1.0));
+                mul(u, wSq)
+            });
+            axpyInPlace(1.0, m.w, m.w);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_fused_jit_detached_w_detected", match ckFusedJit { Err(_) -> true, Ok(_) -> false })?;
+
+    // (b) Dependent node `previous = addScalar(width, 1)` recorded BEFORE `axpyInPlace(..., width)`
+    // keeps its pre-write value (2), while `width` has post-write value (2) and post-write ops see (2)
+    let preWriteRes = jit2(fromList([1], [1.0]), fromList([2], [2.0, 3.0]), (header, payload) -> {
+        let width = square(header);
+        let previous = addScalar(width, 1.0);
+        axpyInPlace(1.0, ones([1]), width);
+        let after = addScalar(width, 10.0);
+        let k = floatToInt(item(previous));
+        let postOk = absF(item(after) - 12.0) < 1.0e-5;
+        if (postOk) sumAll(fromImmArray([k], toImmArray(payload))) else zeros([1])
+    });
+    let _ = assertTrue("jit2_prewrite_dependent_preserved", absF(item(preWriteRes) - 5.0) < 1.0e-5)?;
+
+    // 11. Round 6 Astra probe: in-place write via `reshape(width, [1, 1])` view preserves pre-write
+    // dependents (`before=2`, `indirect=4`) while post-write `after=12` observes updated buffer
+    let viewWriteRes = jit2(fromList([1], [1.0]), fromList([2], [2.0, 3.0]), (header, payload) -> {
+        let width = square(header);
+        let before = addScalar(width, 1.0);
+        let indirect = square(before);
+        let v = reshape(width, [1, 1]);
+        axpyInPlace(1.0, ones([1, 1]), v);
+        let after = addScalar(width, 10.0);
+        let k = floatToInt(item(before));
+        let valsOk = absF(item(indirect) - 4.0) < 1.0e-5 && absF(item(after) - 12.0) < 1.0e-5;
+        if (valsOk) sumAll(fromImmArray([k], toImmArray(payload))) else zeros([1])
+    });
+    let _ = assertTrue("jit2_reshape_view_inplace_preserved", absF(item(viewWriteRes) - 5.0) < 1.0e-5)?;
+    Ok(())
+}
+
 def runAll(): Result Void String = {
     let _ = testBroadcasting()?;
     let _ = testUniversalOps()?;
@@ -868,6 +1273,8 @@ def runAll(): Result Void String = {
     let _ = testAstraRegressions()?;
     let _ = testContractRegressions()?;
     let _ = testLowPrecisionWeights()?;
+    let _ = testParallelAutodiff()?;
+    let _ = testRound2AstraRegressions()?;
     Ok(())
 }
 
