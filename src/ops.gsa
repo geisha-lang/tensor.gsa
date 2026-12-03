@@ -737,9 +737,9 @@ pub def bgemmNT(a0: Tensor, b0: Tensor): Tensor = {
 
 pub def reshape(t0: Tensor, newShape: List Int): Tensor = {
     let t = materializeSymbolic(t0);
-    let out = Tensor { buf: t.buf, gpuBuf: t.gpuBuf, shape: newShape, numel: t.numel, device: t.device, nodeId: -1, irId: -1, symNodeId: -1, verNodeId: t.verNodeId, version: t.version, isSymbolic: false, tapeRef: None, verTapeRef: t.verTapeRef, jitRef: None };
+    let out = Tensor { buf: t.buf, gpuBuf: t.gpuBuf, shape: newShape, numel: t.numel, device: t.device, nodeId: -1, irId: -1, symNodeId: t.symNodeId, verNodeId: t.verNodeId, version: t.version, isSymbolic: false, tapeRef: None, verTapeRef: t.verTapeRef, jitRef: t.jitRef };
     let origShape = t.shape;
-    customVjp([t], out, (g: Tensor) -> [Tensor { buf: g.buf, gpuBuf: g.gpuBuf, shape: origShape, numel: g.numel, device: g.device, nodeId: -1, irId: -1, symNodeId: -1, verNodeId: g.verNodeId, version: g.version, isSymbolic: false, tapeRef: None, verTapeRef: g.verTapeRef, jitRef: None }])
+    customVjp([t], out, (g: Tensor) -> [Tensor { buf: g.buf, gpuBuf: g.gpuBuf, shape: origShape, numel: g.numel, device: g.device, nodeId: -1, irId: -1, symNodeId: g.symNodeId, verNodeId: g.verNodeId, version: g.version, isSymbolic: false, tapeRef: None, verTapeRef: g.verTapeRef, jitRef: g.jitRef }])
 }
 
 verified def insertAt(xs: List Int, idx: Int, val: Int): List Int =

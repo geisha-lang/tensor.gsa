@@ -219,8 +219,14 @@ def materializeNode(tr: JitTrace, nid: Int): Tensor =
                     },
                     None -> zerosOn([0], Cpu),
                 };
-                cellSet(slotCell, Some(res));
-                res
+                let tagged = Tensor {
+                    buf: res.buf, gpuBuf: res.gpuBuf, shape: res.shape, numel: res.numel,
+                    device: res.device, nodeId: res.nodeId, irId: -1, symNodeId: nid,
+                    verNodeId: res.verNodeId, version: res.version, isSymbolic: false,
+                    tapeRef: res.tapeRef, verTapeRef: res.verTapeRef, jitRef: cellGet(tr.pin),
+                };
+                cellSet(slotCell, Some(tagged));
+                tagged
             },
         },
         None -> zerosOn([0], Cpu),
@@ -270,9 +276,9 @@ pub def materializeSymbolic(t: Tensor): Tensor =
                 if (shapeEq(m.shape, t.shape)) m
                 else Tensor {
                     buf: m.buf, gpuBuf: m.gpuBuf, shape: t.shape, numel: t.numel,
-                    device: m.device, nodeId: -1, irId: -1, symNodeId: -1,
+                    device: m.device, nodeId: -1, irId: -1, symNodeId: nid,
                     verNodeId: m.verNodeId, version: m.version, isSymbolic: false,
-                    tapeRef: None, verTapeRef: m.verTapeRef, jitRef: None,
+                    tapeRef: None, verTapeRef: m.verTapeRef, jitRef: m.jitRef,
                 }
             }
         },
@@ -829,9 +835,10 @@ pub def toList(t0: Tensor): List Float = {
 }
 
 pub def axpyInPlace(alpha: Float, x0: Tensor, y0: Tensor): Void = {
-    // Before mutating a symbolic trace node in-place, materialize any already-recorded
-    // dependent nodes so they preserve the pre-write value (matching eager semantics).
-    if (y0.isSymbolic) {
+    // Before mutating a symbolic trace node (or any materialized/reshaped/detached storage
+    // alias of one) in-place, materialize all already-recorded dependent nodes so they
+    // preserve their pre-write values (matching eager semantics).
+    if (y0.symNodeId >= 0) {
         match resolveJitTrace(y0) {
             Some(tr) -> {
                 cellSet(tr.aborted, true);

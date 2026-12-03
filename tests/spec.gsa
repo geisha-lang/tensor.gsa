@@ -1241,6 +1241,21 @@ def testRound2AstraRegressions(): Result Void String = {
         if (postOk) sumAll(fromImmArray([k], toImmArray(payload))) else zeros([1])
     });
     let _ = assertTrue("jit2_prewrite_dependent_preserved", absF(item(preWriteRes) - 5.0) < 1.0e-5)?;
+
+    // 11. Round 6 Astra probe: in-place write via `reshape(width, [1, 1])` view preserves pre-write
+    // dependents (`before=2`, `indirect=4`) while post-write `after=12` observes updated buffer
+    let viewWriteRes = jit2(fromList([1], [1.0]), fromList([2], [2.0, 3.0]), (header, payload) -> {
+        let width = square(header);
+        let before = addScalar(width, 1.0);
+        let indirect = square(before);
+        let v = reshape(width, [1, 1]);
+        axpyInPlace(1.0, ones([1, 1]), v);
+        let after = addScalar(width, 10.0);
+        let k = floatToInt(item(before));
+        let valsOk = absF(item(indirect) - 4.0) < 1.0e-5 && absF(item(after) - 12.0) < 1.0e-5;
+        if (valsOk) sumAll(fromImmArray([k], toImmArray(payload))) else zeros([1])
+    });
+    let _ = assertTrue("jit2_reshape_view_inplace_preserved", absF(item(viewWriteRes) - 5.0) < 1.0e-5)?;
     Ok(())
 }
 
