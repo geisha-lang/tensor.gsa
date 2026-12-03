@@ -226,6 +226,35 @@ def materializeNode(tr: JitTrace, nid: Int): Tensor =
         None -> zerosOn([0], Cpu),
     }
 
+def materializeDependentsOf(tr: JitTrace, targetId: Int): Void = {
+    let n = vecLen(tr.nodes);
+    if (targetId < 0 || targetId >= n) ()
+    else {
+        let dep = arrayNew(n, false);
+        arraySet(dep, targetId, true);
+        let i = cellNew(targetId + 1);
+        while (cellGet(i) < n) {
+            let idx = cellGet(i);
+            let isDep = match vecGet(tr.nodes, idx) {
+                Some(IrBin(_, a, b)) -> (a >= 0 && a < n && arrayGet(dep, a)) || (b >= 0 && b < n && arrayGet(dep, b)),
+                Some(IrUnary(_, a)) -> a >= 0 && a < n && arrayGet(dep, a),
+                Some(IrScale(a, _)) -> a >= 0 && a < n && arrayGet(dep, a),
+                Some(IrAddScalar(a, _)) -> a >= 0 && a < n && arrayGet(dep, a),
+                Some(IrPowScalar(a, _)) -> a >= 0 && a < n && arrayGet(dep, a),
+                Some(IrClamp(a, _, _)) -> a >= 0 && a < n && arrayGet(dep, a),
+                Some(IrLeakyRelu(a, _)) -> a >= 0 && a < n && arrayGet(dep, a),
+                _ -> false,
+            };
+            if (isDep) {
+                arraySet(dep, idx, true);
+                let _ = materializeNode(tr, idx);
+                ()
+            } else ();
+            cellSet(i, idx + 1)
+        }
+    }
+}
+
 /// If `t` is a symbolic JIT trace tensor, abort its trace and materialize its exact real
 /// value via the actual backend kernels (cached per trace node for in-place write consistency).
 pub def materializeSymbolic(t: Tensor): Tensor =
@@ -800,6 +829,17 @@ pub def toList(t0: Tensor): List Float = {
 }
 
 pub def axpyInPlace(alpha: Float, x0: Tensor, y0: Tensor): Void = {
+    // Before mutating a symbolic trace node in-place, materialize any already-recorded
+    // dependent nodes so they preserve the pre-write value (matching eager semantics).
+    if (y0.isSymbolic) {
+        match resolveJitTrace(y0) {
+            Some(tr) -> {
+                cellSet(tr.aborted, true);
+                materializeDependentsOf(tr, y0.symNodeId)
+            },
+            None -> (),
+        }
+    } else ();
     let x = materializeSymbolic(x0);
     let y = materializeSymbolic(y0);
     checkTapeReadVersion(x);

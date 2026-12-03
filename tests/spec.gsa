@@ -1213,6 +1213,34 @@ def testRound2AstraRegressions(): Result Void String = {
         addScalar(scale(addScalar(scale(addScalar(longIn, 1.0), 2.0), 1.0), 1.0), 0.0)
     );
     let _ = assertTrue("jit2_heterogeneous_input_no_oob", absF(item(sumAll(hetJit)) - 60.0) < 1.0e-4)?;
+
+    // 10. Round 5 Astra probes:
+    // (a) `checkpoint` with fused `jit1(detach(w), ...)` (>4 nodes) detects in-place w mutation
+    let ckFusedJit = tryValueAndGrad(
+        OpsNet { x: fromList([1], [3.0]), w: fromList([1], [5.0]), b: fromList([1], [1.0]) },
+        (m: OpsNet) -> {
+            let y = checkpoint(m.x, (u) -> {
+                let wSq = jit1(detach(m.w), (t) -> scale(addScalar(scale(square(t), 1.0), 0.0), 1.0));
+                mul(u, wSq)
+            });
+            axpyInPlace(1.0, m.w, m.w);
+            sumAll(y)
+        }
+    );
+    let _ = assertTrue("checkpoint_fused_jit_detached_w_detected", match ckFusedJit { Err(_) -> true, Ok(_) -> false })?;
+
+    // (b) Dependent node `previous = addScalar(width, 1)` recorded BEFORE `axpyInPlace(..., width)`
+    // keeps its pre-write value (2), while `width` has post-write value (2) and post-write ops see (2)
+    let preWriteRes = jit2(fromList([1], [1.0]), fromList([2], [2.0, 3.0]), (header, payload) -> {
+        let width = square(header);
+        let previous = addScalar(width, 1.0);
+        axpyInPlace(1.0, ones([1]), width);
+        let after = addScalar(width, 10.0);
+        let k = floatToInt(item(previous));
+        let postOk = absF(item(after) - 12.0) < 1.0e-5;
+        if (postOk) sumAll(fromImmArray([k], toImmArray(payload))) else zeros([1])
+    });
+    let _ = assertTrue("jit2_prewrite_dependent_preserved", absF(item(preWriteRes) - 5.0) < 1.0e-5)?;
     Ok(())
 }
 

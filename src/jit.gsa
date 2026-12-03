@@ -19,7 +19,7 @@ use tensor.tensor.{
     JitTrace, beginJitTrace, endJitTrace, jitStampInput,
     allocTensorOn, detach, isMetal, isCuda,
     resolveTape, resolveJitTrace, beginTape, endTape, stampLeaf, recordTapeNode, runBackwardWithSeed, zerosLike,
-    takeAdError, recordAdError, snapshotTapeVersions, checkCapturedVersionSnap
+    takeAdError, recordAdError, snapshotTapeVersions, checkCapturedVersionSnap, checkTapeReadVersion
 }
 use tensor.metal.{metalJitTryDispatch, metalJitCompileAndDispatch, metalClearJitCache}
 use tensor.cuda.{cudaJitAvailable, cudaJitTryDispatch, cudaJitCompileAndDispatch, cudaClearJitCache}
@@ -407,9 +407,47 @@ def allInputsMatchNumel(tr: JitTrace, targetNumel: Int): Bool = {
     cellGet(ok)
 }
 
+// Verify storage versions of all trace inputs actually reachable from `outId`
+// (so fused JIT inside `checkpoint` still detects in-place mutations of detached outer weights
+// while leaving unused outer parameters free to mutate).
+def checkReachableInputVersions(tr: JitTrace, outId: Int): Void = {
+    let n = vecLen(tr.nodes);
+    if (outId < 0 || outId >= n) ()
+    else {
+        let used = arrayNew(n, false);
+        arraySet(used, outId, true);
+        let k = cellNew(outId);
+        while (cellGet(k) >= 0) {
+            let idx = cellGet(k);
+            if (arrayGet(used, idx)) {
+                match vecGet(tr.nodes, idx) {
+                    Some(IrInput(slot)) -> match vecGet(tr.inputs, slot) {
+                        Some(inp) -> checkTapeReadVersion(inp),
+                        None -> (),
+                    },
+                    Some(IrBin(_, a, b)) -> {
+                        if (a >= 0 && a < n) arraySet(used, a, true) else ();
+                        if (b >= 0 && b < n) arraySet(used, b, true) else ()
+                    },
+                    Some(IrUnary(_, a)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    Some(IrScale(a, _)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    Some(IrAddScalar(a, _)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    Some(IrPowScalar(a, _)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    Some(IrClamp(a, _, _)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    Some(IrLeakyRelu(a, _)) -> if (a >= 0 && a < n) arraySet(used, a, true) else (),
+                    None -> (),
+                }
+            } else ();
+            cellSet(k, idx - 1)
+        }
+    }
+}
+
 def tryExecuteTrace(tr: JitTrace, symOut: Tensor): Option Tensor = {
     if (!allInputsMatchNumel(tr, symOut.numel)) None
-    else if (isCuda(symOut.device)) {
+    else {
+        checkReachableInputVersions(tr, symOut.irId);
+        if (isCuda(symOut.device)) {
         let out = allocTensorOn(symOut.shape, symOut.device);
         if (out.numel == 0) Some(out)
         else {
@@ -482,6 +520,7 @@ def tryExecuteTrace(tr: JitTrace, symOut: Tensor): Option Tensor = {
             executeTraceCpu(tr, symOut.irId, out);
             Some(out)
         }
+    }
     }
 }
 
