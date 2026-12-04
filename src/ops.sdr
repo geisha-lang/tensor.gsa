@@ -383,10 +383,10 @@ pub def leakyRelu(a0: Tensor, slope: Float): Tensor =
 
 pub def negT(a: Tensor): Tensor = scale(a, -1.0)
 
-instance Add Tensor { def (+)(a, b) = add(a, b) }
-instance Sub Tensor { def (-)(a, b) = sub(a, b) }
-instance Mul Tensor { def (*)(a, b) = mul(a, b) }
-instance Div Tensor { def (/)(a, b) = divT(a, b) }
+instance Add Tensor Tensor Tensor { def (+)(a, b) = add(a, b) }
+instance Sub Tensor Tensor Tensor { def (-)(a, b) = sub(a, b) }
+instance Mul Tensor Tensor Tensor { def (*)(a, b) = mul(a, b) }
+instance Div Tensor Tensor Tensor { def (/)(a, b) = divT(a, b) }
 instance Neg Tensor { def neg(a) = negT(a) }
 
 // ============================================================================
